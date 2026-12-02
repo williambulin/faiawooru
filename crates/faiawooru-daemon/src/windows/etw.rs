@@ -90,6 +90,12 @@ fn on_network(
     }
     let port = parser.try_parse::<u16>("dport").map(u16::from_be).unwrap_or(0);
     let app = procs.app(pid);
+    // A UDP send is traced as it's handed down, before WFP gets a say: one our filters drop (WFP reports it as
+    // blocked) never left, so it's neither traffic nor an allowed connection. The trace only runs while
+    // enforcing, so the engine's verdict is what the filters do. (TCP connects are traced once established.)
+    if matches!(kind, Kind::Send) && protocol == Protocol::Udp && !engine.verdict(&app, remote) {
+        return;
+    }
     let size = parser.try_parse::<u32>("size").unwrap_or(0) as u64;
     match kind {
         Kind::Send => engine.record_traffic(&app, Some(local), 0, size),
