@@ -4,7 +4,7 @@
 //! Platform backends feed it events (`traffic`, `connection`, `dns`) from their own threads, ask it for
 //! decisions (`decision_for`), and are told to re-apply the firewall whenever the rules or the mode change.
 
-use crate::store::Store;
+use crate::store::{Seen, Store, Usage};
 use faiawooru_api::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -13,8 +13,8 @@ use std::sync::{Mutex, OnceLock};
 /// What a platform has to provide.
 pub trait Backend: Send + Sync {
     fn capabilities(&self) -> Capabilities;
-    /// Makes the firewall match `mode` and `rules`. Called at start and after every change.
-    fn apply(&self, mode: Mode, rules: &HashMap<AppId, Decision>) -> Result<(), String>;
+    /// Makes the firewall match the policy. Called at start and after every change.
+    fn apply(&self, policy: &Policy) -> Result<(), String>;
     /// The interfaces with their cumulative (rx, tx) byte counters.
     fn interfaces(&self) -> Vec<(Interface, u64, u64)>;
     /// Called once a second before the history moves on (for backends that poll).
@@ -27,7 +27,42 @@ pub trait Backend: Send + Sync {
     fn shutdown(&self);
 }
 
+/// What the firewall should do, for backends that install filters ahead of time (Windows; Linux decides per
+/// connection through `Engine::verdict` instead).
+#[allow(dead_code)]
+pub struct Policy {
+    pub mode: Mode,
+    pub rules: HashMap<AppId, Decision>,
+    /// Destination rules, with the addresses their host covers right now (from the DNS answers seen).
+    pub hosts: Vec<(AppId, Vec<IpAddr>, Decision)>,
+}
+
 const MAX_REQUESTS: usize = 5000;
+/// Destinations remembered per app.
+const MAX_DESTINATIONS: usize = 300;
+
+/// Whether a destination rule's `host` (a name, covering its subdomains, or an address) covers a connection to
+/// `remote`, whose name (from DNS) may be known.
+fn host_matches(host: &str, remote: IpAddr, name: Option<&str>) -> bool {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return address == remote;
+    }
+    name.is_some_and(|name| name_matches(host, name))
+}
+
+fn name_matches(host: &str, name: &str) -> bool {
+    let (host, name) = (host.to_ascii_lowercase(), name.to_ascii_lowercase());
+    name == host || name.ends_with(&format!(".{host}"))
+}
+
+/// Whether `decision` lets a connection to `remote` through.
+fn permits(decision: Decision, remote: IpAddr) -> bool {
+    match decision {
+        Decision::Allow => true,
+        Decision::Deny => false,
+        Decision::Local => is_local(remote),
+    }
+}
 const MAX_DNS: usize = 20000;
 /// Seconds without traffic or rule after which an app disappears from the list.
 const FORGET_AFTER_MS: u64 = HISTORY_SECONDS as u64 * 1000;
@@ -114,6 +149,20 @@ struct InterfaceStats {
 #[derive(Default)]
 struct State {
     mode: Mode,
+    stall: bool,
+    /// Cached: asking the OS takes a process launch.
+    autostart: Option<bool>,
+    /// Lifetime bytes per app, persisted.
+    usage: HashMap<AppId, Usage>,
+    usage_dirty: bool,
+    /// Destination rules per app: host (name or address) → decision.
+    host_rules: HashMap<AppId, HashMap<String, Decision>>,
+    /// Blocked attempts per second, oldest first, `HISTORY_SECONDS` long; and in the current second.
+    blocked: VecDeque<u64>,
+    blocked_now: u64,
+    /// A DNS answer gave a ruled host a new address: the firewall needs it (done on the next tick).
+    reapply_pending: bool,
+    ticks: u64,
     rules: HashMap<AppId, Decision>,
     names: HashMap<AppId, String>,
     apps: HashMap<AppId, AppStats>,
@@ -129,6 +178,37 @@ struct State {
     error: Option<String>,
 }
 
+impl State {
+    /// The app's own rule (a rule for a whole executable also covers its services).
+    fn app_rule(&self, app: &AppId) -> Option<Decision> {
+        self.rules.get(app).copied().or_else(|| {
+            app.service.as_ref().and_then(|_| self.rules.get(&AppId::exe(app.path.clone())).copied())
+        })
+    }
+
+    /// The most specific destination rule of the app (or its executable) covering `remote`.
+    fn host_rule(&self, app: &AppId, remote: IpAddr) -> Option<Decision> {
+        let name = self.dns.get(&remote).map(String::as_str);
+        let exe = app.service.as_ref().map(|_| AppId::exe(app.path.clone()));
+        [Some(app), exe.as_ref()].into_iter().flatten().find_map(|a| {
+            self.host_rules
+                .get(a)?
+                .iter()
+                .filter(|(host, _)| host_matches(host, remote, name))
+                .max_by_key(|(host, _)| host.len())
+                .map(|(_, decision)| *decision)
+        })
+    }
+
+    /// (allowed, decided by a rule)
+    fn verdict(&self, app: &AppId, remote: IpAddr) -> (bool, bool) {
+        match self.host_rule(app, remote).or_else(|| self.app_rule(app)) {
+            Some(decision) => (permits(decision, remote), true),
+            None => (self.mode == Mode::AllowAll, false),
+        }
+    }
+}
+
 pub struct Engine {
     state: Mutex<State>,
     backend: OnceLock<Box<dyn Backend>>,
@@ -140,6 +220,17 @@ impl Engine {
         let saved = store.load();
         let state = State {
             mode: saved.mode,
+            stall: saved.stall,
+            autostart: crate::autostart::enabled(),
+            usage: store.load_usage().into_iter().map(|u| (u.app.clone(), u)).collect(),
+            host_rules: {
+                let mut map: HashMap<AppId, HashMap<String, Decision>> = HashMap::new();
+                for rule in &saved.host_rules {
+                    map.entry(rule.app.clone()).or_default().insert(rule.host.clone(), rule.decision);
+                }
+                map
+            },
+            blocked: VecDeque::from(vec![0; HISTORY_SECONDS]),
             rules: saved.rules.iter().map(|r| (r.app.clone(), r.decision)).collect(),
             names: saved.rules.iter().map(|r| (r.app.clone(), r.name.clone())).collect(),
             next_request: 1,
@@ -165,24 +256,15 @@ impl Engine {
 
     // ---- what backends call --------------------------------------------------------------------------------
 
-    pub fn mode(&self) -> Mode {
-        self.lock().mode
+    /// Whether blocked connections should be dropped silently (time out) rather than refused.
+    pub fn stall(&self) -> bool {
+        self.lock().stall
     }
 
-    pub fn decision_for(&self, app: &AppId) -> Option<Decision> {
-        let state = self.lock();
-        state.rules.get(app).copied().or_else(|| {
-            // A rule for the whole executable also covers its services.
-            app.service.as_ref().and_then(|_| state.rules.get(&AppId::exe(app.path.clone())).copied())
-        })
-    }
-
-    /// Whether a new connection from `app` may go out right now.
-    pub fn allows(&self, app: &AppId) -> bool {
-        match self.decision_for(app) {
-            Some(decision) => decision == Decision::Allow,
-            None => self.mode() == Mode::AllowAll,
-        }
+    /// Whether a new connection from `app` to `remote` may go out right now: the most specific destination rule,
+    /// else the app's rule, else the mode.
+    pub fn verdict(&self, app: &AppId, remote: IpAddr) -> bool {
+        self.lock().verdict(app, remote).0
     }
 
     /// Bytes moved by `app`. `local` picks the interface.
@@ -190,11 +272,36 @@ impl Engine {
         let name = self.name_for(app);
         let mut state = self.lock();
         let iface = local.and_then(|a| state.local_addresses.get(&a).cloned()).unwrap_or_default();
-        let stats = state.apps.entry(app.clone()).or_insert_with(|| AppStats::new(name));
+        let now = now_ms();
+        let stats = state.apps.entry(app.clone()).or_insert_with(|| AppStats::new(name.clone()));
         let entry = stats.current.entry(iface).or_default();
         entry.0 += rx;
         entry.1 += tx;
-        stats.last_seen_ms = now_ms();
+        stats.last_seen_ms = now;
+        if rx + tx > 0 {
+            let usage = state.usage.entry(app.clone()).or_insert_with(|| Usage {
+                app: app.clone(),
+                name,
+                first_seen_ms: now,
+                ..Default::default()
+            });
+            usage.rx += rx;
+            usage.tx += tx;
+            usage.last_seen_ms = now;
+            state.usage_dirty = true;
+        }
+    }
+
+    fn save_usage(&self) {
+        let usage: Vec<Usage> = {
+            let mut state = self.lock();
+            if !state.usage_dirty {
+                return;
+            }
+            state.usage_dirty = false;
+            state.usage.values().cloned().collect()
+        };
+        self.store.save_usage(&usage);
     }
 
     /// A new connection (or a blocked attempt). Logs it, and asks the user when enforcing and the app has no
@@ -224,6 +331,47 @@ impl Engine {
         stats.current_connects += 1;
         if action == Action::Blocked {
             stats.blocked_attempts += 1;
+            state.blocked_now += 1;
+        }
+
+        // Where it went, kept with its lifetime usage.
+        {
+            let usage = state.usage.entry(app.clone()).or_insert_with(|| Usage {
+                app: app.clone(),
+                name: name.clone(),
+                first_seen_ms: now,
+                last_seen_ms: now,
+                ..Default::default()
+            });
+            let key = host.clone().unwrap_or_else(|| remote.to_string());
+            let index = match usage.destinations.iter().position(|d| d.host == key) {
+                Some(i) => i,
+                None => {
+                    if usage.destinations.len() >= MAX_DESTINATIONS {
+                        if let Some(oldest) =
+                            usage.destinations.iter().enumerate().min_by_key(|(_, d)| d.last_ms).map(|(i, _)| i)
+                        {
+                            usage.destinations.swap_remove(oldest);
+                        }
+                    }
+                    usage.destinations.push(Seen { host: key, ..Default::default() });
+                    usage.destinations.len() - 1
+                }
+            };
+            let seen = &mut usage.destinations[index];
+            seen.attempts += 1;
+            if action == Action::Blocked {
+                seen.blocked += 1;
+            }
+            seen.last_ms = now;
+            let address = remote.to_string();
+            if !seen.addresses.contains(&address) {
+                if seen.addresses.len() >= 8 {
+                    seen.addresses.remove(0);
+                }
+                seen.addresses.push(address);
+            }
+            state.usage_dirty = true;
         }
 
         // Blocked attempts repeat (TCP retries); log each flow once a second at most.
@@ -251,8 +399,7 @@ impl Engine {
             }
         }
 
-        let undecided = !state.rules.contains_key(app)
-            && !app.service.as_ref().is_some_and(|_| state.rules.contains_key(&AppId::exe(app.path.clone())));
+        let undecided = !state.verdict(app, remote).1;
         if action == Action::Blocked && state.mode == Mode::Enforce && undecided {
             if let Some(prompt) = state.prompts.iter_mut().find(|p| p.app == *app) {
                 prompt.attempts += 1;
@@ -282,8 +429,13 @@ impl Engine {
             return;
         }
         let mut state = self.lock();
+        let ruled = state.host_rules.values().flat_map(|r| r.keys()).any(|h| name_matches(h, &host));
         for address in addresses {
-            if state.dns.insert(address, host.clone()).is_none() {
+            let previous = state.dns.insert(address, host.clone());
+            if ruled && previous.as_deref() != Some(host.as_str()) {
+                state.reapply_pending = true;
+            }
+            if previous.is_none() {
                 state.dns_order.push_back(address);
                 if state.dns_order.len() > MAX_DNS {
                     if let Some(old) = state.dns_order.pop_front() {
@@ -372,15 +524,40 @@ impl Engine {
         apps.retain(|app, stats| {
             rules.contains_key(app) || !stats.history.is_empty() || now - stats.last_seen_ms < FORGET_AFTER_MS
         });
+        let blocked = std::mem::take(&mut state.blocked_now);
+        state.blocked.pop_front();
+        state.blocked.push_back(blocked);
+        state.ticks += 1;
+        let save = state.ticks % 60 == 0;
+        let reapply = std::mem::take(&mut state.reapply_pending);
+        drop(state);
+        if reapply {
+            self.reapply();
+        }
+        if save {
+            self.save_usage();
+        }
     }
 
     fn reapply(&self) {
-        let (mode, rules) = {
+        let policy = {
             let state = self.lock();
-            (state.mode, state.rules.clone())
+            let mut hosts = Vec::new();
+            for (app, rules) in &state.host_rules {
+                for (host, decision) in rules {
+                    let addresses: Vec<IpAddr> = match host.parse::<IpAddr>() {
+                        Ok(address) => vec![address],
+                        Err(_) => state.dns.iter().filter(|(_, n)| name_matches(host, n)).map(|(a, _)| *a).collect(),
+                    };
+                    if !addresses.is_empty() {
+                        hosts.push((app.clone(), addresses, *decision));
+                    }
+                }
+            }
+            Policy { mode: state.mode, rules: state.rules.clone(), hosts }
         };
         let result = match self.backend() {
-            Some(backend) => backend.apply(mode, &rules),
+            Some(backend) => backend.apply(&policy),
             None => Ok(()),
         };
         if let Err(e) = &result {
@@ -400,9 +577,16 @@ impl Engine {
                 decision: *decision,
             })
             .collect();
-        let mode = state.mode;
+        let (mode, stall) = (state.mode, state.stall);
+        let host_rules = state
+            .host_rules
+            .iter()
+            .flat_map(|(app, rules)| {
+                rules.iter().map(|(host, decision)| HostRule { app: app.clone(), host: host.clone(), decision: *decision })
+            })
+            .collect();
         drop(state);
-        self.store.save(mode, rules);
+        self.store.save(mode, rules, stall, host_rules);
     }
 
     /// `--demo`: pretend to enforce, so blocked attempts turn into prompts (the backend still blocks nothing).
@@ -411,6 +595,7 @@ impl Engine {
     }
 
     pub fn shutdown(&self) {
+        self.save_usage();
         if let Some(backend) = self.backend() {
             backend.shutdown();
         }
@@ -427,6 +612,8 @@ impl Engine {
             capabilities,
             interfaces: state.interfaces.iter().map(|i| i.info.clone()).collect(),
             pending_prompts: state.prompts.len(),
+            autostart: state.autostart,
+            stall: state.stall,
             error: state.error.clone(),
         }
     }
@@ -450,6 +637,35 @@ impl Engine {
         self.save();
         self.reapply();
         Ok(self.status())
+    }
+
+    pub fn set_stall(&self, enabled: bool) -> Result<Status, String> {
+        if enabled && !self.backend().is_some_and(|b| b.capabilities().can_stall) {
+            return Err("this backend can't make blocked connections time out".into());
+        }
+        log!("time out blocked connections: {enabled}");
+        self.lock().stall = enabled;
+        self.save();
+        Ok(self.status())
+    }
+
+    pub fn set_autostart(&self, enabled: bool) -> Result<Status, String> {
+        let result = crate::autostart::set(enabled);
+        let now = crate::autostart::enabled();
+        self.lock().autostart = now;
+        result.map(|()| {
+            log!("start at login: {enabled}");
+            self.status()
+        })
+    }
+
+    /// An app's icon, for paths the backend has seen (so the API can't be used to probe the file system).
+    pub fn icon(&self, path: &str) -> Option<std::sync::Arc<crate::icons::Icon>> {
+        let known = {
+            let state = self.lock();
+            state.apps.keys().chain(state.rules.keys()).chain(state.usage.keys()).any(|a| a.path == path)
+        };
+        known.then(|| crate::icons::get(path)).flatten()
     }
 
     pub fn traffic(&self, interface: Option<&str>, points: usize) -> Traffic {
@@ -481,6 +697,9 @@ impl Engine {
                     tx_rate,
                     rx_total: history.rx.iter().sum(),
                     tx_total: history.tx.iter().sum(),
+                    host_rules: state.host_rules.get(app).map_or(0, |r| r.len() as u32),
+                    lifetime_rx: state.usage.get(app).map_or(0, |u| u.rx),
+                    lifetime_tx: state.usage.get(app).map_or(0, |u| u.tx),
                     history,
                     last_seen_ms: stats.last_seen_ms,
                     blocked_attempts: stats.blocked_attempts,
@@ -488,20 +707,30 @@ impl Engine {
                 })
             })
             .collect();
-        // Apps with a rule but no traffic yet still show up (on "all"), so they can be switched.
+        // Apps with a rule or past traffic but none now still show up (on "all"), so they can be switched.
         if interface.is_none() {
-            for (app, decision) in &state.rules {
+            let idle = state.rules.keys().chain(state.usage.keys()).collect::<HashSet<_>>();
+            for app in idle {
                 if !state.apps.contains_key(app) {
+                    let usage = state.usage.get(app);
                     apps.push(AppTraffic {
                         app: app.clone(),
-                        name: state.names.get(app).cloned().unwrap_or_else(|| app.file_name().to_string()),
-                        rule: Some(*decision),
+                        name: state
+                            .names
+                            .get(app)
+                            .cloned()
+                            .or_else(|| usage.map(|u| u.name.clone()))
+                            .unwrap_or_else(|| app.file_name().to_string()),
+                        rule: state.rules.get(app).copied(),
+                        lifetime_rx: usage.map_or(0, |u| u.rx),
+                        lifetime_tx: usage.map_or(0, |u| u.tx),
                         rx_rate: 0,
                         tx_rate: 0,
                         rx_total: 0,
                         tx_total: 0,
+                        host_rules: state.host_rules.get(app).map_or(0, |r| r.len() as u32),
                         history: series(std::iter::empty(), points).0,
-                        last_seen_ms: 0,
+                        last_seen_ms: usage.map_or(0, |u| u.last_seen_ms),
                         blocked_attempts: 0,
                         connections: 0,
                     });
@@ -514,7 +743,11 @@ impl Engine {
                 .then(b.last_seen_ms.cmp(&a.last_seen_ms))
                 .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        Traffic { interface: interface.map(String::from), total, rx_rate, tx_rate, apps }
+        let per = HISTORY_SECONDS.div_ceil(points.clamp(1, HISTORY_SECONDS));
+        let blocked: Vec<u64> = state.blocked.iter().copied().collect();
+        let mut blocked: Vec<u64> = blocked.rchunks(per).map(|c| c.iter().sum()).collect();
+        blocked.reverse();
+        Traffic { interface: interface.map(String::from), total, rx_rate, tx_rate, apps, blocked }
     }
 
     /// Newest last; only those after `after`, at most `limit` (the newest ones).
@@ -537,16 +770,97 @@ impl Engine {
         self.lock().prompts.clone()
     }
 
-    pub fn answer(&self, id: u64, decision: Decision) -> Result<(), String> {
-        let app = {
+    pub fn answer(&self, id: u64, choice: Choice) -> Result<(), String> {
+        let (app, decision) = {
             let mut state = self.lock();
             let index = state.prompts.iter().position(|p| p.id == id).ok_or("no such prompt")?;
             let prompt = state.prompts.remove(index);
             state.names.insert(prompt.app.clone(), prompt.name.clone());
-            prompt.app
+            let host = prompt.host.clone().unwrap_or_else(|| prompt.remote.clone());
+            log!("answer for {} ({}): {choice:?} {host}", prompt.app, prompt.name);
+            let decision = match choice {
+                Choice::AllowAll => Decision::Allow,
+                Choice::AllowLocal => Decision::Local,
+                Choice::AllowHost => Decision::Deny,
+                Choice::BlockHost => Decision::Allow,
+                Choice::BlockAll => Decision::Deny,
+            };
+            let host_decision = match choice {
+                Choice::AllowHost => Some(Decision::Allow),
+                Choice::BlockHost => Some(Decision::Deny),
+                _ => None,
+            };
+            if let Some(host_decision) = host_decision {
+                state.host_rules.entry(prompt.app.clone()).or_default().insert(host, host_decision);
+            }
+            (prompt.app, decision)
         };
+        // Saves and re-applies, with the destination rule.
         self.set_rule(app, Some(decision));
         Ok(())
+    }
+
+    /// Where `app` connected or tried to, newest first, with the destination rules (also those for places not
+    /// seen yet).
+    pub fn destinations(&self, app: &AppId) -> Vec<Destination> {
+        let state = self.lock();
+        let rules = state.host_rules.get(app);
+        let mut list: Vec<Destination> = state
+            .usage
+            .get(app)
+            .map(|u| {
+                u.destinations
+                    .iter()
+                    .map(|d| Destination {
+                        host: d.host.clone(),
+                        addresses: d.addresses.clone(),
+                        attempts: d.attempts,
+                        blocked: d.blocked,
+                        last_ms: d.last_ms,
+                        rule: rules.and_then(|r| r.get(&d.host).copied()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (host, decision) in rules.into_iter().flatten() {
+            if !list.iter().any(|d| &d.host == host) {
+                list.push(Destination {
+                    host: host.clone(),
+                    addresses: Vec::new(),
+                    attempts: 0,
+                    blocked: 0,
+                    last_ms: 0,
+                    rule: Some(*decision),
+                });
+            }
+        }
+        list.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then(a.host.cmp(&b.host)));
+        list
+    }
+
+    pub fn set_host_rule(&self, app: AppId, host: String, decision: Option<Decision>) -> Vec<Destination> {
+        {
+            let mut state = self.lock();
+            log!("destination rule: {app} {host} → {decision:?}");
+            match decision {
+                Some(d) => {
+                    state.host_rules.entry(app.clone()).or_default().insert(host, d);
+                }
+                None => {
+                    if let Some(rules) = state.host_rules.get_mut(&app) {
+                        rules.remove(&host);
+                        if rules.is_empty() {
+                            state.host_rules.remove(&app);
+                        }
+                    }
+                }
+            }
+            // A decision about one of its destinations answers the app's prompt.
+            state.prompts.retain(|p| p.app != app);
+        }
+        self.save();
+        self.reapply();
+        self.destinations(&app)
     }
 
     pub fn rules(&self) -> Vec<Rule> {

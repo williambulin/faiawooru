@@ -14,10 +14,12 @@
 
 #[macro_use]
 mod log;
+mod autostart;
 mod demo;
 mod dns;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod engine;
+mod icons;
 mod server;
 mod store;
 
@@ -64,6 +66,10 @@ fn args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    // The demo's made-up rules and usage must never land in the real state.
+    if args.demo && !std::env::args().any(|a| a == "--state") {
+        args.state = std::env::temp_dir().join("faiawooru-demo").join("state.json");
+    }
     Ok(args)
 }
 
@@ -88,6 +94,7 @@ fn run() -> Result<(), String> {
         return Err("the API token is too short".into());
     }
 
+    autostart::init(&token_file);
     let stop = Arc::new(AtomicBool::new(false));
     install_stop_handler(stop.clone());
 

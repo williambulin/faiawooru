@@ -18,6 +18,11 @@
 //! | POST   | `/prompts/<id>`      | [`Answer`]                         | `()`                 |
 //! | GET    | `/rules`             |                                    | `Vec<`[`Rule`]`>`    |
 //! | PUT    | `/rules`             | [`SetRule`]                        | `Vec<`[`Rule`]`>`    |
+//! | PUT    | `/autostart`         | [`SetAutostart`]                   | [`Status`]           |
+//! | PUT    | `/stall`             | [`SetStall`]                       | [`Status`]           |
+//! | GET    | `/destinations`      | `?path=<exe>&service=<name>`       | `Vec<`[`Destination`]`>` |
+//! | PUT    | `/destinations`      | [`SetHostRule`]                    | `Vec<`[`Destination`]`>` |
+//! | GET    | `/icon`              | `?path=<executable>`               | PNG / SVG bytes      |
 //! | POST   | `/shutdown`          |                                    | `()`                 |
 
 use serde::{Deserialize, Serialize};
@@ -46,11 +51,47 @@ pub enum Mode {
 pub enum Decision {
     Allow,
     Deny,
+    /// Only the local network: private and link-local addresses, multicast, and Tailscale (100.64.0.0/10,
+    /// fd7a:115c:a1e0::/48). Not used for destination rules.
+    Local,
+}
+
+/// The local network as `Decision::Local` means it: (address, prefix length).
+pub const LOCAL_NETWORKS: &[(&str, u8)] = &[
+    ("10.0.0.0", 8),
+    ("172.16.0.0", 12),
+    ("192.168.0.0", 16),
+    ("169.254.0.0", 16),
+    ("100.64.0.0", 10),
+    ("224.0.0.0", 4),
+    ("255.255.255.255", 32),
+    ("fc00::", 7),
+    ("fe80::", 10),
+    ("ff00::", 8),
+];
+
+/// Whether `address` is in [`LOCAL_NETWORKS`] (or loopback).
+pub fn is_local(address: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    if address.is_loopback() {
+        return true;
+    }
+    LOCAL_NETWORKS.iter().any(|(network, prefix)| match (address, network.parse::<IpAddr>()) {
+        (IpAddr::V4(a), Ok(IpAddr::V4(n))) => {
+            let mask = if *prefix == 0 { 0 } else { u32::MAX << (32 - *prefix as u32) };
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), Ok(IpAddr::V6(n))) => {
+            let mask = if *prefix == 0 { 0 } else { u128::MAX << (128 - *prefix as u32) };
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    })
 }
 
 /// What the firewall identifies an app by: its executable, plus the service name for processes that host
 /// services (svchost.exe on Windows, a systemd unit on Linux) so services can be told apart.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct AppId {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +149,10 @@ pub struct Capabilities {
     pub can_block: bool,
     /// Whether traffic is counted per app (true everywhere, TCP only on Linux).
     pub per_app_traffic: bool,
+    /// Whether blocked connections can be dropped silently, so they time out instead of failing at once
+    /// (Linux; on Windows that needs a kernel driver).
+    #[serde(default)]
+    pub can_stall: bool,
     /// Why something is missing, for the UI to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -120,6 +165,12 @@ pub struct Status {
     pub capabilities: Capabilities,
     pub interfaces: Vec<Interface>,
     pub pending_prompts: usize,
+    /// Whether the backend starts by itself at boot / login; `None` where that isn't supported.
+    #[serde(default)]
+    pub autostart: Option<bool>,
+    /// Blocked connections are dropped silently (the app sees a time-out) instead of refused at once.
+    #[serde(default)]
+    pub stall: bool,
     /// Set when the firewall could not be applied; the UI shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -151,6 +202,14 @@ pub struct AppTraffic {
     /// Bytes over the whole history window.
     pub rx_total: u64,
     pub tx_total: u64,
+    /// How many destination rules the app has.
+    #[serde(default)]
+    pub host_rules: u32,
+    /// Bytes since the backend first saw the app, across restarts (all interfaces).
+    #[serde(default)]
+    pub lifetime_rx: u64,
+    #[serde(default)]
+    pub lifetime_tx: u64,
     pub history: Series,
     /// Unix milliseconds.
     pub last_seen_ms: u64,
@@ -167,6 +226,38 @@ pub struct Traffic {
     pub tx_rate: u64,
     /// Sorted by bytes over the window, busiest first.
     pub apps: Vec<AppTraffic>,
+    /// Blocked attempts per bucket over the window (all interfaces), oldest first.
+    #[serde(default)]
+    pub blocked: Vec<u64>,
+}
+
+/// Somewhere an app connected or tried to: a host name when a DNS answer for it was seen, else an address.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Destination {
+    pub host: String,
+    /// The addresses seen for it (a few).
+    pub addresses: Vec<String>,
+    pub attempts: u64,
+    pub blocked: u64,
+    pub last_ms: u64,
+    /// The rule for this destination; `None` inherits the app's.
+    pub rule: Option<Decision>,
+}
+
+/// `decision: None` removes the rule (the destination inherits the app's). `host` is a host name (which also
+/// covers its subdomains) or an address.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SetHostRule {
+    pub app: AppId,
+    pub host: String,
+    pub decision: Option<Decision>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostRule {
+    pub app: AppId,
+    pub host: String,
+    pub decision: Decision,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,7 +329,23 @@ pub struct SetMode {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Answer {
-    pub decision: Decision,
+    pub choice: Choice,
+}
+
+/// The answers to a prompt.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    /// The app may connect anywhere.
+    AllowAll,
+    /// Only to the local network (see [`Decision::Local`]).
+    AllowLocal,
+    /// Only to the destination it asked for.
+    AllowHost,
+    /// Anywhere but the destination it asked for.
+    BlockHost,
+    /// Nowhere.
+    BlockAll,
 }
 
 /// `decision: None` removes the rule.
@@ -246,6 +353,16 @@ pub struct Answer {
 pub struct SetRule {
     pub app: AppId,
     pub decision: Option<Decision>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SetAutostart {
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SetStall {
+    pub enabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -376,8 +493,20 @@ mod client {
             self.get("/prompts")
         }
 
-        pub fn answer(&self, prompt: u64, decision: Decision) -> Result<()> {
-            self.send("POST", &format!("/prompts/{prompt}"), Answer { decision })
+        pub fn answer(&self, prompt: u64, choice: Choice) -> Result<()> {
+            self.send("POST", &format!("/prompts/{prompt}"), Answer { choice })
+        }
+
+        pub fn destinations(&self, app: &AppId) -> Result<Vec<Destination>> {
+            let mut path = format!("/destinations?path={}", encode(&app.path));
+            if let Some(service) = &app.service {
+                path.push_str(&format!("&service={}", encode(service)));
+            }
+            self.get(&path)
+        }
+
+        pub fn set_host_rule(&self, app: AppId, host: String, decision: Option<Decision>) -> Result<Vec<Destination>> {
+            self.send("PUT", "/destinations", SetHostRule { app, host, decision })
         }
 
         pub fn rules(&self) -> Result<Vec<Rule>> {
@@ -386,6 +515,31 @@ mod client {
 
         pub fn set_rule(&self, app: AppId, decision: Option<Decision>) -> Result<Vec<Rule>> {
             self.send("PUT", "/rules", SetRule { app, decision })
+        }
+
+        pub fn set_autostart(&self, enabled: bool) -> Result<Status> {
+            self.send("PUT", "/autostart", SetAutostart { enabled })
+        }
+
+        pub fn set_stall(&self, enabled: bool) -> Result<Status> {
+            self.send("PUT", "/stall", SetStall { enabled })
+        }
+
+        /// An app's icon: the image bytes and their content type (`image/png` or `image/svg+xml`), or `None`
+        /// when the backend has none for it.
+        pub fn icon(&self, path: &str) -> Result<Option<(Vec<u8>, String)>> {
+            let request = self.auth(self.agent.get(&self.url(&format!("/icon?path={}", encode(path)))));
+            match request.call() {
+                Ok(response) => {
+                    let kind = response.content_type().to_string();
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::Read::take(response.into_reader(), 4 << 20), &mut bytes)
+                        .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+                    Ok(Some((bytes, kind)))
+                }
+                Err(ureq::Error::Status(404, _)) => Ok(None),
+                Err(e) => Self::handle::<()>(Err(e)).map(|_| None),
+            }
         }
 
         pub fn shutdown(&self) -> Result<()> {

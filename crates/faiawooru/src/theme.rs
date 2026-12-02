@@ -18,6 +18,8 @@ pub const TX: u32 = 0xff8a3d;
 pub const ALLOW: u32 = 0x3ccf7a;
 pub const DENY: u32 = 0xf0524f;
 pub const ACCENT: u32 = 0xff6a3d;
+/// "Local network only".
+pub const LOCAL: u32 = 0xa58bff;
 
 pub fn ui_font() -> &'static str {
     ".SystemUIFont"
@@ -81,6 +83,35 @@ pub fn switch(id: impl Into<ElementId>, on: bool, dimmed: bool) -> Stateful<Div>
         .when(dimmed, |d| d.opacity(0.45))
         .cursor_pointer()
         .child(div().size(px(16.)).rounded_full().bg(rgb(0xffffff)))
+}
+
+/// One button of a row of icon buttons (a multi-state switch): tinted with `color` when selected.
+pub fn icon_toggle(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    color: u32,
+    selected: bool,
+    tip: impl Into<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .size(px(22.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .border_1()
+        .when(selected, |d| d.bg(rgba((color << 8) | 0x30)).border_color(rgb(color)))
+        .when(!selected, |d| d.border_color(transparent_black()).hover(|s| s.bg(rgb(HOVER))))
+        .tooltip(tooltip(tip))
+        .child(svg().path(format!("icons/{icon}.svg")).size(px(12.)).text_color(rgb(if selected { color } else { MUTED })))
+}
+
+/// The frame around a row of `icon_toggle`s.
+pub fn icon_toggles() -> Div {
+    div().flex_none().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(rgb(BG)).border_1().border_color(rgb(BORDER))
 }
 
 /// A tab in a row of tabs.

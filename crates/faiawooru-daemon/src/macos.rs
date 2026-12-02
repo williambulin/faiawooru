@@ -28,11 +28,12 @@ impl Backend for MacBackend {
             platform: "macos".into(),
             can_block: false,
             per_app_traffic: true,
+            can_stall: false,
             note: Some("Blocking on macOS needs a signed Network Extension; faiawooru only monitors there for now.".into()),
         }
     }
 
-    fn apply(&self, _mode: Mode, _rules: &HashMap<AppId, Decision>) -> Result<(), String> {
+    fn apply(&self, _policy: &crate::engine::Policy) -> Result<(), String> {
         Ok(())
     }
 

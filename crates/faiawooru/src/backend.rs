@@ -2,10 +2,11 @@
 //! latest answers in a GPUI entity the windows observe. Also starts the backend when nothing answers.
 
 use faiawooru_api::{
-    AppId, Client, ClientError, Decision, Mode, Prompt, Request, Status, Traffic,
+    AppId, Choice, Client, ClientError, Decision, Destination, Mode, Prompt, Request, Status, Traffic,
 };
 use gpui::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Points per graph (600 s / 150 = 4 s buckets).
@@ -32,6 +33,14 @@ pub struct Backend {
     pub interface: Option<String>,
     /// Bumped on every poll, so views can tell new data from old.
     pub generation: u64,
+    /// App icons by executable path; `None` when the backend has none.
+    pub icons: HashMap<String, Option<Arc<Image>>>,
+    icons_loading: bool,
+    /// Whether this frontend starts at login (the backend's own entry is in `status.autostart`).
+    pub login: bool,
+    /// Apps whose destination list is open; their destinations are polled with the rest.
+    pub expanded: HashSet<AppId>,
+    pub destinations: HashMap<AppId, Vec<Destination>>,
     started_daemon: bool,
     _poll: Task<()>,
 }
@@ -41,15 +50,21 @@ struct Poll {
     traffic: Option<Traffic>,
     prompts: Option<Vec<Prompt>>,
     requests: Option<Vec<Request>>,
+    destinations: Vec<(AppId, Vec<Destination>)>,
 }
 
 impl Backend {
     pub fn new(token: String, cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Some((client, interface, after)) = this
+                let Some((client, interface, after, expanded)) = this
                     .read_with(cx, |b, _| {
-                        (b.client.clone(), b.interface.clone(), b.requests.back().map(|r| r.id).unwrap_or(0))
+                        (
+                            b.client.clone(),
+                            b.interface.clone(),
+                            b.requests.back().map(|r| r.id).unwrap_or(0),
+                            b.expanded.iter().cloned().collect::<Vec<_>>(),
+                        )
                     })
                     .ok()
                 else {
@@ -60,13 +75,17 @@ impl Backend {
                     .spawn(async move {
                         let status = client.status();
                         if status.is_err() {
-                            return Poll { status, traffic: None, prompts: None, requests: None };
+                            return Poll { status, traffic: None, prompts: None, requests: None, destinations: Vec::new() };
                         }
                         Poll {
                             status,
                             traffic: client.traffic(interface.as_deref(), GRAPH_POINTS).ok(),
                             prompts: client.prompts().ok(),
                             requests: client.requests(after, 1000).ok(),
+                            destinations: expanded
+                                .into_iter()
+                                .filter_map(|app| client.destinations(&app).ok().map(|d| (app, d)))
+                                .collect(),
                         }
                     })
                     .await;
@@ -76,8 +95,13 @@ impl Backend {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         });
+        // FAIAWOORU_PORT: talk to a backend on another port (a `--demo` one, say) and never start one.
+        let port = std::env::var("FAIAWOORU_PORT").ok();
         Self {
-            client: Client::local(token),
+            client: match &port {
+                Some(port) => Client::new(format!("http://127.0.0.1:{port}"), token),
+                None => Client::local(token),
+            },
             connection: Connection::Connecting,
             status: None,
             traffic: Traffic::default(),
@@ -85,7 +109,12 @@ impl Backend {
             prompts: Vec::new(),
             interface: None,
             generation: 0,
-            started_daemon: false,
+            icons: HashMap::new(),
+            icons_loading: false,
+            login: crate::platform::login::enabled(),
+            expanded: HashSet::new(),
+            destinations: HashMap::new(),
+            started_daemon: port.is_some(),
             _poll: poll,
         }
     }
@@ -138,6 +167,11 @@ impl Backend {
         if let Some(prompts) = poll.prompts {
             self.prompts = prompts;
         }
+        for (app, destinations) in poll.destinations {
+            if self.expanded.contains(&app) {
+                self.destinations.insert(app, destinations);
+            }
+        }
         if let Some(requests) = poll.requests {
             self.requests.extend(requests);
             while self.requests.len() > MAX_REQUESTS {
@@ -145,10 +179,82 @@ impl Backend {
             }
         }
         self.generation += 1;
+        self.fetch_icons(cx);
         let entity = cx.entity();
         // After this update: opening the window renders it, and rendering reads this entity.
         cx.defer(move |cx| crate::prompt::sync(entity, cx));
         cx.notify();
+    }
+
+    /// Fetches the icons of the listed apps that aren't known yet, a batch at a time.
+    fn fetch_icons(&mut self, cx: &mut Context<Self>) {
+        if self.icons_loading {
+            return;
+        }
+        let missing: Vec<String> = self
+            .traffic
+            .apps
+            .iter()
+            .map(|a| a.app.path.clone())
+            .filter(|p| !self.icons.contains_key(p))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .take(24)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.icons_loading = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    missing.into_iter().filter_map(|p| client.icon(&p).ok().map(|icon| (p, icon))).collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |b, cx| {
+                b.icons_loading = false;
+                for (path, icon) in fetched {
+                    let image = icon.and_then(|(bytes, kind)| {
+                        let format = if kind.contains("svg") {
+                            ImageFormat::Svg
+                        } else if kind.contains("png") {
+                            ImageFormat::Png
+                        } else {
+                            return None;
+                        };
+                        Some(Arc::new(Image::from_bytes(format, bytes)))
+                    });
+                    b.icons.insert(path, image);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Start at login": this frontend's login item, and the backend's own entry where it has one.
+    pub fn autostart(&self) -> bool {
+        self.login && self.status.as_ref().and_then(|s| s.autostart).unwrap_or(true)
+    }
+
+    pub fn set_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Err(e) = crate::platform::login::set(enabled) {
+            eprintln!("faiawooru: could not change the login item: {e}");
+        }
+        self.login = crate::platform::login::enabled();
+        if let Some(status) = self.status.as_mut().filter(|s| s.autostart.is_some()) {
+            status.autostart = Some(enabled);
+        }
+        self.act(cx, move |c| c.set_autostart(enabled), |b, status, _| b.status = Some(status));
+    }
+
+    pub fn set_stall(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(status) = self.status.as_mut() {
+            status.stall = enabled;
+        }
+        self.act(cx, move |c| c.set_stall(enabled), |b, status, _| b.status = Some(status));
     }
 
     /// Tries to start the backend again after a failure.
@@ -205,12 +311,43 @@ impl Backend {
         self.act(cx, move |c| c.set_rule(app, decision), |_, _, _| {});
     }
 
-    pub fn answer(&mut self, prompt: u64, decision: Decision, cx: &mut Context<Self>) {
+    /// Opens or closes an app's destination list.
+    pub fn toggle_expanded(&mut self, app: AppId, cx: &mut Context<Self>) {
+        if self.expanded.remove(&app) {
+            self.destinations.remove(&app);
+            cx.notify();
+            return;
+        }
+        self.expanded.insert(app.clone());
+        cx.notify();
+        let key = app.clone();
+        self.act(cx, move |c| c.destinations(&app), move |b, list, _| {
+            if b.expanded.contains(&key) {
+                b.destinations.insert(key, list);
+            }
+        });
+    }
+
+    pub fn set_host_rule(&mut self, app: AppId, host: String, decision: Option<Decision>, cx: &mut Context<Self>) {
+        if let Some(list) = self.destinations.get_mut(&app) {
+            for destination in list.iter_mut().filter(|d| d.host == host) {
+                destination.rule = decision;
+            }
+        }
+        let key = app.clone();
+        self.act(cx, move |c| c.set_host_rule(app, host, decision), move |b, list, _| {
+            if b.expanded.contains(&key) {
+                b.destinations.insert(key, list);
+            }
+        });
+    }
+
+    pub fn answer(&mut self, prompt: u64, choice: Choice, cx: &mut Context<Self>) {
         self.prompts.retain(|p| p.id != prompt);
         let entity = cx.entity();
         // After this update: opening the window renders it, and rendering reads this entity.
         cx.defer(move |cx| crate::prompt::sync(entity, cx));
-        self.act(cx, move |c| c.answer(prompt, decision), |_, _, _| {});
+        self.act(cx, move |c| c.answer(prompt, choice), |_, _, _| {});
     }
 
     /// Stops the backend (and so the firewall), then quits.

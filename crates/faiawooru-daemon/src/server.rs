@@ -102,15 +102,44 @@ fn handle(engine: &Engine, token: &str, stop: &AtomicBool, mut request: HttpRequ
             let Ok(id) = p["/prompts/".len()..].parse::<u64>() else {
                 return error(request, 400, "bad prompt id");
             };
-            match parse::<Answer>(&body).and_then(|a| engine.answer(id, a.decision)) {
+            match parse::<Answer>(&body).and_then(|a| engine.answer(id, a.choice)) {
                 Ok(()) => reply(request, 200, ()),
                 Err(e) => error(request, 404, e),
             }
         }
+        (Method::Get, "/destinations") => match param("path") {
+            Some(path) => {
+                let app = AppId { path, service: param("service").filter(|s| !s.is_empty()) };
+                reply(request, 200, engine.destinations(&app))
+            }
+            None => error(request, 400, "path is required"),
+        },
+        (Method::Put, "/destinations") => match parse::<SetHostRule>(&body) {
+            Ok(r) if r.host.trim().is_empty() => error(request, 400, "empty host"),
+            Ok(r) if r.decision == Some(Decision::Local) => error(request, 400, "destination rules allow or block"),
+            Ok(r) => reply(request, 200, engine.set_host_rule(r.app, r.host.trim().to_string(), r.decision)),
+            Err(e) => error(request, 400, e),
+        },
         (Method::Get, "/rules") => reply(request, 200, engine.rules()),
         (Method::Put, "/rules") => match parse::<SetRule>(&body) {
             Ok(r) => reply(request, 200, engine.set_rule(r.app, r.decision)),
             Err(e) => error(request, 400, e),
+        },
+        (Method::Put, "/autostart") => match parse::<SetAutostart>(&body).and_then(|a| engine.set_autostart(a.enabled)) {
+            Ok(status) => reply(request, 200, status),
+            Err(e) => error(request, 500, e),
+        },
+        (Method::Put, "/stall") => match parse::<SetStall>(&body).and_then(|a| engine.set_stall(a.enabled)) {
+            Ok(status) => reply(request, 200, status),
+            Err(e) => error(request, 400, e),
+        },
+        (Method::Get, "/icon") => match param("path").and_then(|p| engine.icon(&p)) {
+            Some(icon) => {
+                let header = Header::from_bytes("Content-Type", icon.content_type).unwrap();
+                let cache = Header::from_bytes("Cache-Control", "max-age=86400").unwrap();
+                let _ = request.respond(Response::from_data(icon.bytes.clone()).with_header(header).with_header(cache));
+            }
+            None => error(request, 404, "no icon"),
         },
         (Method::Post, "/shutdown") => {
             log!("shutdown requested over the API");

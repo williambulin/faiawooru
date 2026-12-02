@@ -57,6 +57,7 @@ impl Backend for WindowsBackend {
                 platform: "windows".into(),
                 can_block: false,
                 per_app_traffic: false,
+                can_stall: false,
                 note: Some("Dry run: the backend runs without the firewall or traffic monitoring.".into()),
             };
         }
@@ -64,13 +65,15 @@ impl Backend for WindowsBackend {
             platform: "windows".into(),
             can_block: true,
             per_app_traffic: tracing,
+            // WFP refuses a connect at once (WSAEACCES); dropping it silently needs a kernel callout driver.
+            can_stall: false,
             note: (!tracing).then(|| "The ETW network trace could not start; per-app traffic is unavailable.".into()),
         }
     }
 
-    fn apply(&self, mode: Mode, rules: &HashMap<AppId, Decision>) -> Result<(), String> {
+    fn apply(&self, policy: &crate::engine::Policy) -> Result<(), String> {
         match self.wfp.lock().unwrap().as_mut() {
-            Some(wfp) => wfp.apply(mode, rules, &self.procs),
+            Some(wfp) => wfp.apply(policy, &self.procs),
             None if self.dry_run => Ok(()),
             None => Err("the firewall is shut down".into()),
         }

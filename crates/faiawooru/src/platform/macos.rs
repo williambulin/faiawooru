@@ -63,6 +63,11 @@ define_class!(
             send(Event::Toggle(None));
         }
 
+        #[unsafe(method(openWindow:))]
+        fn open_window(&self, _sender: Option<&AnyObject>) {
+            send(Event::OpenWindow);
+        }
+
         #[unsafe(method(quitUi:))]
         fn quit_ui(&self, _sender: Option<&AnyObject>) {
             send(Event::QuitUi);
@@ -95,6 +100,7 @@ pub fn start_tray(on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<()
         item
     };
     menu.addItem(&item("Open faiawooru", sel!(open:), ""));
+    menu.addItem(&item("Open in a Window", sel!(openWindow:), ""));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item("Close the Window Only (Keep the Firewall)", sel!(quitUi:), ""));
     menu.addItem(&item("Quit and Remove All Firewall Rules", sel!(quit:), "q"));

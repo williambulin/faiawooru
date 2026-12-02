@@ -2,7 +2,7 @@
 //! UAC elevation for the backend, and a few HWND helpers.
 
 use crate::Event;
-use crate::popup::Anchor;
+use crate::panel::Anchor;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -70,8 +70,19 @@ pub fn utc_offset_seconds() -> i64 {
     }
 }
 
-/// Starts the backend elevated: Windows shows the UAC prompt.
+/// Starts the backend elevated: through its scheduled task when "start at login" set one up (no UAC prompt),
+/// otherwise Windows shows the UAC prompt.
 pub fn launch_daemon() -> std::result::Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let task = std::process::Command::new("schtasks")
+        .args(["/Run", "/TN", "faiawooru-daemon"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if task.is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
     let daemon = super::daemon_path()?;
     let token = super::token_file()?;
     let file = HSTRING::from(daemon.as_os_str());
@@ -124,6 +135,7 @@ mod tray {
     const ID_OPEN: usize = 1;
     const ID_QUIT_UI: usize = 2;
     const ID_QUIT: usize = 3;
+    const ID_WINDOW: usize = 4;
     const TIMER_HIDE: usize = 1;
 
     struct Tray {
@@ -214,6 +226,7 @@ mod tray {
             WM_LBUTTONUP => on_event(Event::Toggle(cursor_anchor())),
             WM_RBUTTONUP => match unsafe { menu(hwnd) } {
                 ID_OPEN => on_event(Event::Toggle(cursor_anchor())),
+                ID_WINDOW => on_event(Event::OpenWindow),
                 ID_QUIT_UI => {
                     unsafe {
                         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
@@ -237,6 +250,7 @@ mod tray {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
             let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open faiawooru"));
+            let _ = AppendMenuW(menu, MF_STRING, ID_WINDOW, w!("Open in a window"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT_UI, w!("Close the window only (keep the firewall)"));
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit and remove all firewall rules"));
@@ -284,5 +298,37 @@ mod tray {
             let _ = DeleteObject(mask.into());
             icon
         }
+    }
+}
+
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+
+/// Whether the Run key starts this frontend at login.
+pub fn login_enabled() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("faiawooru"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+pub fn set_login(enabled: bool) -> std::result::Result<(), String> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+    unsafe {
+        let result = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                w!("faiawooru"),
+                REG_SZ.0,
+                Some(value.as_ptr() as *const _),
+                (value.len() * 2) as u32,
+            )
+        } else {
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("faiawooru")) {
+                e if e == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND => windows::Win32::Foundation::ERROR_SUCCESS,
+                e => e,
+            }
+        };
+        result.ok().map_err(|e| e.to_string())
     }
 }

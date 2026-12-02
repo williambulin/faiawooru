@@ -4,7 +4,7 @@
 use crate::backend::Backend;
 use crate::theme::*;
 use crate::titlebar;
-use faiawooru_api::Decision;
+use faiawooru_api::Choice;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -33,7 +33,7 @@ pub fn sync(backend: Entity<Backend>, cx: &mut App) {
             }
         }
         (None, false) => {
-            let size = size(px(440.), px(372.));
+            let size = size(px(460.), px(630.));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size, cx)),
                 titlebar: Some(titlebar::options("faiawooru")),
@@ -94,6 +94,7 @@ impl Render for PromptView {
             None => format!("{}:{}", prompt.remote, prompt.port),
         };
         let id = prompt.id;
+        let host = prompt.host.clone().unwrap_or_else(|| prompt.remote.clone());
         frame.child(
             div()
                 .flex_1()
@@ -133,25 +134,98 @@ impl Render for PromptView {
                             ago(prompt.time_ms)
                         ))),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(FAINT))
-                        .child("Your choice is remembered for this app; change it any time with its switch."),
-                )
+                .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(
+                    "Remembered for this app. Change it any time from its row: the icons, or its destination list.",
+                ))
                 .child(div().flex_1())
                 .child(
                     div()
                         .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(button("deny", "Block", DENY, false).on_click(cx.listener(move |this, _, _, cx| {
-                            this.backend.update(cx, |b, cx| b.answer(id, Decision::Deny, cx))
-                        })))
-                        .child(button("allow", "Allow", ALLOW, true).on_click(cx.listener(move |this, _, _, cx| {
-                            this.backend.update(cx, |b, cx| b.answer(id, Decision::Allow, cx))
-                        }))),
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(choice(id, Choice::AllowAll, "check", ALLOW, true, "Allow", "Anywhere, from now on".into(), cx))
+                        .child(choice(
+                            id,
+                            Choice::AllowLocal,
+                            "home",
+                            LOCAL,
+                            false,
+                            "Local network only",
+                            "Your LAN and Tailscale; nothing on the internet".into(),
+                            cx,
+                        ))
+                        .child(choice(
+                            id,
+                            Choice::AllowHost,
+                            "target",
+                            ALLOW,
+                            false,
+                            "Only this destination",
+                            format!("{host} and its subdomains; everything else is blocked"),
+                            cx,
+                        ))
+                        .child(choice(
+                            id,
+                            Choice::BlockHost,
+                            "target",
+                            DENY,
+                            false,
+                            "Everything but this destination",
+                            format!("{host} stays blocked; everything else is allowed"),
+                            cx,
+                        ))
+                        .child(choice(id, Choice::BlockAll, "block", DENY, true, "Block", "Everywhere, from now on".into(), cx)),
                 ),
         )
     }
+}
+
+/// One of the answers: an icon, a title and what it means. The two "everywhere" answers are filled.
+#[allow(clippy::too_many_arguments)]
+fn choice(
+    prompt: u64,
+    choice: Choice,
+    icon: &'static str,
+    color: u32,
+    filled: bool,
+    title: &'static str,
+    detail: String,
+    cx: &mut Context<PromptView>,
+) -> impl IntoElement {
+    let text = if filled { 0x101010 } else { TEXT };
+    let sub = if filled { 0x1a1a1a } else { MUTED };
+    div()
+        .id(SharedString::from(format!("choice-{choice:?}")))
+        .flex()
+        .items_center()
+        .gap_3()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if filled { color } else { BORDER }))
+        .when(filled, |d| d.bg(rgb(color)).hover(|s| s.opacity(0.9)))
+        .when(!filled, |d| d.bg(rgb(PANEL)).hover(|s| s.border_color(rgb(color)).bg(rgb(RAISED))))
+        .child(
+            div()
+                .flex_none()
+                .size(px(26.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(if filled { 0x00000022 } else { (color << 8) | 0x26 }))
+                .child(svg().path(format!("icons/{icon}.svg")).size(px(14.)).text_color(rgb(if filled { text } else { color }))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(text)).child(title))
+                .child(div().text_size(px(11.)).text_color(rgb(sub)).truncate().child(detail)),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.backend.update(cx, |b, cx| b.answer(prompt, choice, cx))))
 }

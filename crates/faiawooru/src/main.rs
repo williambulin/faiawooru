@@ -9,9 +9,11 @@
 mod backend;
 mod graph;
 mod icons;
+mod panel;
 mod platform;
-mod popup;
 mod prompt;
+mod scrollbar;
+mod search;
 mod theme;
 mod titlebar;
 
@@ -23,7 +25,9 @@ use gpui::*;
 /// What the tray icon sends to the GPUI thread.
 pub enum Event {
     /// Left click: show or hide the popup, near this point when known.
-    Toggle(Option<popup::Anchor>),
+    Toggle(Option<panel::Anchor>),
+    /// Open the main window (or bring it forward).
+    OpenWindow,
     /// Quit the UI and stop the backend (removing every firewall rule).
     Quit,
     /// Quit the UI only; the backend keeps enforcing.
@@ -60,14 +64,19 @@ fn main() {
         }
         // FAIAWOORU_SHOW=1 opens the popup right away (handy while working on it).
         if tray.is_err() || std::env::var_os("FAIAWOORU_SHOW").is_some() {
-            popup::toggle(backend.clone(), None, cx);
+            panel::toggle_popup(backend.clone(), None, cx);
+        }
+
+        if std::env::var_os("FAIAWOORU_WINDOW").is_some() {
+            panel::open_window(backend.clone(), cx);
         }
 
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
                 let backend = backend.clone();
                 let _ = cx.update(|cx| match event {
-                    Event::Toggle(anchor) => popup::toggle(backend, anchor, cx),
+                    Event::Toggle(anchor) => panel::toggle_popup(backend, anchor, cx),
+                    Event::OpenWindow => panel::open_window(backend, cx),
                     Event::Quit => backend.update(cx, |b, cx| b.shutdown_and_quit(cx)),
                     Event::QuitUi => cx.quit(),
                 });

@@ -62,3 +62,28 @@ fn area(window: &mut Window, bounds: Bounds<Pixels>, values: &[u64], peak: f32, 
         window.paint_path(path, rgb(color));
     }
 }
+
+/// Bars of `values` (oldest first) on their own scale, from the bottom up: blocked attempts over time.
+pub fn bars(values: Vec<u64>, color: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let base = Bounds::new(point(bounds.origin.x, bounds.bottom() - px(1.)), size(bounds.size.width, px(1.)));
+            window.paint_quad(fill(base, rgb(0x2c2c2c)));
+            let peak = values.iter().copied().max().unwrap_or(0).max(1) as f32;
+            let width = bounds.size.width / values.len().max(1) as f32;
+            for (i, &value) in values.iter().enumerate() {
+                if value == 0 {
+                    continue;
+                }
+                let height = (bounds.size.height * (value as f32 / peak)).max(px(2.));
+                let bar = Bounds::new(
+                    point(bounds.origin.x + width * i as f32, bounds.bottom() - height),
+                    size((width - px(1.)).max(px(1.)), height),
+                );
+                window.paint_quad(fill(bar, rgb(color)));
+            }
+        },
+    )
+    .size_full()
+}

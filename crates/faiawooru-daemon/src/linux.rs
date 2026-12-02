@@ -2,7 +2,9 @@
 //!
 //! Blocking: an nftables table `inet faiawooru` sends the first packet of every new outgoing TCP / UDP flow to
 //! NFQUEUE 4747. The daemon finds the owning process (/proc/net/* → socket inode → /proc/<pid>/fd), decides
-//! from the rules and the mode, and accepts or drops it. The queue rule has `bypass`: when no daemon listens
+//! from the rules and the mode, and accepts or blocks it. Blocking either drops the packet (the app's connection
+//! times out: the "stall" setting) or marks it and sends it round again, to a rule that rejects it at once
+//! (TCP reset / ICMP admin-prohibited). The queue rule has `bypass`: when no daemon listens
 //! (it crashed, it was killed) packets go through, and the table is deleted on a normal exit.
 //!
 //! Host names: DNS answers coming in (UDP source port 53) go through NFQUEUE 4748, are read and accepted.
@@ -21,6 +23,8 @@ use std::time::{Duration, Instant};
 const QUEUE_CONNECT: u16 = 4747;
 const QUEUE_DNS: u16 = 4748;
 const TABLE: &str = "faiawooru";
+/// Packets the daemon refused; the table's first rules reject them.
+const REJECT_MARK: u32 = 0x4747;
 
 pub fn start(engine: Arc<Engine>, dry_run: bool) -> Result<Box<dyn Backend>, String> {
     if dry_run {
@@ -50,7 +54,14 @@ pub fn start(engine: Arc<Engine>, dry_run: bool) -> Result<Box<dyn Backend>, Str
                     }
                 };
                 let accept = decide(&engine, &sockets, message.get_payload());
-                message.set_verdict(if accept { nfq::Verdict::Accept } else { nfq::Verdict::Drop });
+                if accept {
+                    message.set_verdict(nfq::Verdict::Accept);
+                } else if engine.stall() {
+                    message.set_verdict(nfq::Verdict::Drop);
+                } else {
+                    message.set_nfmark(REJECT_MARK);
+                    message.set_verdict(nfq::Verdict::Repeat);
+                }
                 let _ = queue.verdict(message);
             }
         })
@@ -99,6 +110,8 @@ fn install_table() -> Result<(), String> {
             "table inet {TABLE} {{
   chain output {{
     type filter hook output priority filter - 5; policy accept;
+    meta mark {REJECT_MARK:#x} meta l4proto tcp reject with tcp reset
+    meta mark {REJECT_MARK:#x} reject with icmpx admin-prohibited
     oifname \"lo\" accept
     meta l4proto {{ tcp, udp }} ct state new {}
   }}
@@ -147,12 +160,13 @@ impl Backend for LinuxBackend {
             platform: "linux".into(),
             can_block: !self.dry_run,
             per_app_traffic: true,
+            can_stall: !self.dry_run,
             note: Some("Per-app traffic counts TCP only on Linux.".into()),
         }
     }
 
     /// Decisions are taken live from the engine for each new flow, so there is nothing to install.
-    fn apply(&self, _mode: Mode, _rules: &HashMap<AppId, Decision>) -> Result<(), String> {
+    fn apply(&self, _policy: &crate::engine::Policy) -> Result<(), String> {
         Ok(())
     }
 
@@ -268,7 +282,7 @@ fn decide(engine: &Engine, sockets: &Sockets, data: &[u8]) -> bool {
         Some(pid) => app_for_pid(pid),
         None => AppId::exe("kernel"),
     };
-    let allowed = engine.allows(&app);
+    let allowed = engine.verdict(&app, packet.destination);
     let action = if allowed { Action::Allowed } else { Action::Blocked };
     engine.connection(
         &app,

@@ -4,8 +4,21 @@
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-const ICONS: [(&str, &str); 8] = [
+const ICONS: &[(&str, &str)] = &[
     ("close", r#"<path d="M5 5l14 14M19 5L5 19"/>"#),
+    ("search", r#"<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>"#),
+    ("minimize", r#"<path d="M5 12h14"/>"#),
+    ("maximize", r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#),
+    ("restore", r#"<rect x="4" y="8" width="12" height="12" rx="1"/><path d="M8 8V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-3"/>"#),
+    ("expand", r#"<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>"#),
+    ("chevron-up", r#"<path d="M6 15l6-6 6 6"/>"#),
+    ("chevron-right", r#"<path d="M9 6l6 6-6 6"/>"#),
+    ("check", r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#),
+    ("block", r#"<circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/>"#),
+    ("home", r#"<path d="M4 11l8-7 8 7"/><path d="M6 9.5V20h12V9.5"/><path d="M10 20v-5h4v5"/>"#),
+    ("inherit", r#"<path d="M9 5L4 10l5 5"/><path d="M4 10h9a7 7 0 0 1 7 7v2"/>"#),
+    ("target", r#"<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="0.8"/>"#),
+    ("chevron-down", r#"<path d="M6 9l6 6 6-6"/>"#),
     ("down", r#"<path d="M12 4v16M5 13l7 7 7-7"/>"#),
     ("up", r#"<path d="M12 20V4M5 11l7-7 7 7"/>"#),
     (

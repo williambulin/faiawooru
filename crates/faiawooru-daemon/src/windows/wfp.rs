@@ -1,5 +1,10 @@
-//! The Windows Filtering Platform part: our own sublayer with one filter per rule, plus a catch-all block while
+//! The Windows Filtering Platform part: our own sublayer with filters for the rules, plus a catch-all block while
 //! enforcing, all on the outbound ALE connect layers (TCP connects and the first packet of UDP flows).
+//!
+//! Within the sublayer the heaviest matching filter decides:
+//! 15 loopback (permit) > 12 destination rules (app + remote address) > 11 local networks for "local only" apps
+//! (permit) > 10 app rules > 1 everything else (block, while enforcing).
+//! Destination rules for host names cover the addresses seen in DNS answers for them; new answers re-apply.
 //!
 //! Everything is added through a *dynamic* session: when the daemon exits, crashes or is killed, the Base
 //! Filtering Engine deletes it all, so faiawooru can never leave the machine offline behind its back.
@@ -7,9 +12,9 @@
 //! Blocked attempts are reported through a net event subscription (classify drops whose filter is ours).
 
 use super::Procs;
-use crate::engine::Engine;
-use faiawooru_api::{Action, AppId, Decision, Mode, Protocol};
-use std::collections::{HashMap, HashSet};
+use crate::engine::{Engine, Policy};
+use faiawooru_api::{Action, AppId, Decision, LOCAL_NETWORKS, Mode, Protocol};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
@@ -26,6 +31,8 @@ const LAYERS: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_C
 
 const WEIGHT_CATCH_ALL: u8 = 1;
 const WEIGHT_RULE: u8 = 10;
+const WEIGHT_LOCAL: u8 = 11;
+const WEIGHT_HOST: u8 = 12;
 const WEIGHT_LOOPBACK: u8 = 15;
 
 pub struct Wfp {
@@ -84,7 +91,7 @@ impl Wfp {
     }
 
     /// Replaces all our filters, in one transaction.
-    pub fn apply(&mut self, mode: Mode, rules: &HashMap<AppId, Decision>, procs: &Procs) -> Result<(), String> {
+    pub fn apply(&mut self, policy: &Policy, procs: &Procs) -> Result<(), String> {
         unsafe {
             check("FwpmTransactionBegin0", FwpmTransactionBegin0(self.engine, 0))?;
         }
@@ -96,15 +103,43 @@ impl Wfp {
             }
             let mut added = Vec::new();
             for layer in LAYERS {
+                let v6 = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V6;
                 added.push(self.add_loopback(layer)?);
-                for (app, decision) in rules {
-                    match self.add_rule(layer, app, *decision, procs) {
-                        Ok(id) => added.push(id),
-                        // A rule for an app that's gone (uninstalled) must not take the others down.
-                        Err(e) => log!("skipping the rule for {app}: {e}"),
+                for (app, decision) in &policy.rules {
+                    // A rule for an app that's gone (uninstalled) must not take the others down.
+                    let mut add = |remote: Remote, action, weight, what: &str| {
+                        match self.add_app_filter(layer, app, remote, action, weight, what, procs) {
+                            Ok(id) => added.push(id),
+                            Err(e) => log!("skipping a rule for {app}: {e}"),
+                        }
+                    };
+                    match decision {
+                        Decision::Allow => add(Remote::Any, FWP_ACTION_PERMIT, WEIGHT_RULE, "allow"),
+                        Decision::Deny => add(Remote::Any, FWP_ACTION_BLOCK, WEIGHT_RULE, "block"),
+                        Decision::Local => {
+                            for (network, prefix) in LOCAL_NETWORKS {
+                                let Ok(address) = network.parse::<IpAddr>() else { continue };
+                                if address.is_ipv6() == v6 {
+                                    add(Remote::Network(address, *prefix), FWP_ACTION_PERMIT, WEIGHT_LOCAL, "allow local");
+                                }
+                            }
+                            add(Remote::Any, FWP_ACTION_BLOCK, WEIGHT_RULE, "block non-local");
+                        }
                     }
                 }
-                if mode == Mode::Enforce {
+                for (app, addresses, decision) in &policy.hosts {
+                    let (action, what) = match decision {
+                        Decision::Deny => (FWP_ACTION_BLOCK, "block destination"),
+                        _ => (FWP_ACTION_PERMIT, "allow destination"),
+                    };
+                    for address in addresses.iter().filter(|a| a.is_ipv6() == v6) {
+                        match self.add_app_filter(layer, app, Remote::Address(*address), action, WEIGHT_HOST, what, procs) {
+                            Ok(id) => added.push(id),
+                            Err(e) => log!("skipping a destination rule for {app}: {e}"),
+                        }
+                    }
+                }
+                if policy.mode == Mode::Enforce {
                     added.push(self.add_filter(layer, "block everything else", FWP_ACTION_BLOCK, WEIGHT_CATCH_ALL, &mut [])?);
                 }
             }
@@ -136,7 +171,17 @@ impl Wfp {
         self.add_filter(layer, "allow loopback", FWP_ACTION_PERMIT, WEIGHT_LOOPBACK, &mut [condition])
     }
 
-    fn add_rule(&self, layer: GUID, app: &AppId, decision: Decision, procs: &Procs) -> Result<u64, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn add_app_filter(
+        &self,
+        layer: GUID,
+        app: &AppId,
+        remote: Remote,
+        action: FWP_ACTION_TYPE,
+        weight: u8,
+        what: &str,
+        procs: &Procs,
+    ) -> Result<u64, String> {
         let mut app_id = AppIdBlob::new(app, procs)?;
         let mut conditions = vec![FWPM_FILTER_CONDITION0 {
             fieldKey: FWPM_CONDITION_ALE_APP_ID,
@@ -158,12 +203,49 @@ impl Wfp {
             condition.conditionValue.Anonymous.sd = sd.blob();
             conditions.push(condition);
         }
-        let action = match decision {
-            Decision::Allow => FWP_ACTION_PERMIT,
-            Decision::Deny => FWP_ACTION_BLOCK,
+        // The remote address condition; its values must outlive FwpmFilterAdd0.
+        let mut v6_address = FWP_BYTE_ARRAY16::default();
+        let mut v4_network = FWP_V4_ADDR_AND_MASK::default();
+        let mut v6_network = FWP_V6_ADDR_AND_MASK::default();
+        let mut condition = FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType: FWP_MATCH_EQUAL,
+            ..Default::default()
         };
-        let name = format!("{decision:?} {app}");
-        self.add_filter(layer, &name, action, WEIGHT_RULE, &mut conditions)
+        let target = match remote {
+            Remote::Any => String::new(),
+            Remote::Address(IpAddr::V4(a)) => {
+                condition.conditionValue.r#type = FWP_UINT32;
+                condition.conditionValue.Anonymous.uint32 = u32::from(a); // host byte order
+                conditions.push(condition);
+                format!(" → {a}")
+            }
+            Remote::Address(IpAddr::V6(a)) => {
+                v6_address.byteArray16 = a.octets();
+                condition.conditionValue.r#type = FWP_BYTE_ARRAY16_TYPE;
+                condition.conditionValue.Anonymous.byteArray16 = &mut v6_address;
+                conditions.push(condition);
+                format!(" → {a}")
+            }
+            Remote::Network(IpAddr::V4(a), prefix) => {
+                v4_network.addr = u32::from(a);
+                v4_network.mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) };
+                condition.conditionValue.r#type = FWP_V4_ADDR_MASK;
+                condition.conditionValue.Anonymous.v4AddrMask = &mut v4_network;
+                conditions.push(condition);
+                format!(" → {a}/{prefix}")
+            }
+            Remote::Network(IpAddr::V6(a), prefix) => {
+                v6_network.addr = a.octets();
+                v6_network.prefixLength = prefix;
+                condition.conditionValue.r#type = FWP_V6_ADDR_MASK;
+                condition.conditionValue.Anonymous.v6AddrMask = &mut v6_network;
+                conditions.push(condition);
+                format!(" → {a}/{prefix}")
+            }
+        };
+        let name = format!("{what} {app}{target}");
+        self.add_filter(layer, &name, action, weight, &mut conditions)
     }
 
     fn add_filter(
@@ -244,6 +326,14 @@ impl Drop for Wfp {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// What a filter matches on the remote side.
+#[derive(Clone, Copy)]
+enum Remote {
+    Any,
+    Address(IpAddr),
+    Network(IpAddr, u8),
 }
 
 /// What the net event callback hands to the worker thread.

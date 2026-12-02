@@ -2,7 +2,7 @@
 //! natively; GNOME needs the AppIndicator extension), and pkexec to start the backend as root.
 
 use crate::Event;
-use crate::popup::Anchor;
+use crate::panel::Anchor;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -73,6 +73,12 @@ impl ksni::Tray for Tray {
             StandardItem {
                 label: "Open faiawooru".into(),
                 activate: Box::new(|tray: &mut Self| (tray.on_event)(Event::Toggle(None))),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Open in a window".into(),
+                activate: Box::new(|tray: &mut Self| (tray.on_event)(Event::OpenWindow)),
                 ..Default::default()
             }
             .into(),
