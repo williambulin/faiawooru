@@ -13,7 +13,9 @@ use crate::graph::{bars, graph};
 use crate::scrollbar::{Drag, scrollbar};
 use crate::search::SearchBox;
 use crate::theme::*;
-use faiawooru_api::{Action, AppId, AppTraffic, Decision, InterfaceKind, Request, Zone, ZoneMode, ZoneModes, ZoneRules};
+use faiawooru_api::{
+    Action, AppId, AppTraffic, Decision, InterfaceKind, Request, TopDestination, Zone, ZoneMode, ZoneModes, ZoneRules,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::cmp::Ordering;
@@ -35,9 +37,15 @@ const COL_GRAPH: f32 = 72.;
 const COL_RATE: f32 = 66.;
 const COL_TOTAL: f32 = 64.;
 const COL_ACCESS: f32 = 92.;
+const COL_RULES: f32 = 40.;
 const COL_TIME: f32 = 58.;
 const COL_PROCESS: f32 = 132.;
 const COL_STATUS: f32 = 70.;
+const COL_APP: f32 = 120.;
+const COL_HITS: f32 = 60.;
+const COL_BLOCKED: f32 = 52.;
+const COL_LAST: f32 = 58.;
+const COL_RULE: f32 = 80.;
 
 /// Where the tray icon was clicked, in logical screen pixels.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +72,7 @@ impl Global for Windows {}
 enum View {
     Apps,
     Requests,
+    Destinations,
     Settings,
 }
 
@@ -72,6 +81,7 @@ enum AppSort {
     Name,
     Recent,
     Total,
+    Rules,
     Access,
 }
 
@@ -89,6 +99,23 @@ enum RequestSort {
     Process,
     Destination,
     Status,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TopSort {
+    Hits,
+    Blocked,
+    Host,
+    App,
+    Last,
+}
+
+/// Which destinations: every one, those that got through at least once, those blocked at least once.
+#[derive(Clone, Copy, PartialEq)]
+enum TopFilter {
+    All,
+    Passed,
+    Blocked,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,6 +140,11 @@ pub struct Panel {
     apps_drag: Drag,
     requests_scroll: UniformListScrollHandle,
     requests_drag: Drag,
+    top_sort: (TopSort, bool),
+    top_filter: TopFilter,
+    top_zone: Option<Zone>,
+    top_scroll: UniformListScrollHandle,
+    top_drag: Drag,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -362,6 +394,7 @@ impl Panel {
                 // A new query starts at the top.
                 this.apps_scroll.set_offset(point(px(0.), px(0.)));
                 this.requests_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+                this.top_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
                 cx.notify()
             }),
         ];
@@ -390,6 +423,11 @@ impl Panel {
             apps_drag: Drag::default(),
             requests_scroll: UniformListScrollHandle::new(),
             requests_drag: Drag::default(),
+            top_sort: (TopSort::Hits, true),
+            top_filter: TopFilter::All,
+            top_zone: None,
+            top_scroll: UniformListScrollHandle::new(),
+            top_drag: Drag::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -674,9 +712,17 @@ impl Panel {
         let backend = self.backend.read(cx);
         let apps = backend.traffic.apps.len();
         let requests = backend.requests.len();
+        let destinations = match &backend.top {
+            Some(top) => format!("Destinations  {}", top.len()),
+            None => "Destinations".to_string(),
+        };
         let select = |view: View| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.view = view;
+                if view == View::Destinations {
+                    // Polled from now on (a second at most); not worth stopping when the tab is left.
+                    this.backend.update(cx, |b, _| b.watch_top = true);
+                }
                 cx.notify();
             })
         };
@@ -694,10 +740,14 @@ impl Panel {
                     .on_click(select(View::Requests)),
             )
             .child(
+                icon_tab("view-destinations", "dns", destinations, self.view == View::Destinations)
+                    .on_click(select(View::Destinations)),
+            )
+            .child(
                 icon_tab("view-settings", "settings", "Settings", self.view == View::Settings).on_click(select(View::Settings)),
             )
             .child(div().flex_1())
-            .when(self.view != View::Settings, |d| d.child(div().w(px(190.)).text_size(px(12.)).child(self.search.clone())))
+            .when(self.view != View::Settings, |d| d.child(div().w(px(190.)).min_w(px(96.)).text_size(px(12.)).child(self.search.clone())))
     }
 
     // ---- apps ---------------------------------------------------------------------------------------------------
@@ -707,7 +757,7 @@ impl Panel {
             (key, !self.app_sort.1)
         } else {
             // Names A→Z and blocked apps first; numbers biggest first.
-            (key, matches!(key, AppSort::Recent | AppSort::Total))
+            (key, matches!(key, AppSort::Recent | AppSort::Total | AppSort::Rules))
         };
         cx.notify();
     }
@@ -747,6 +797,7 @@ impl Panel {
                     .cmp(&(b.rx_total + b.tx_total))
                     .then((a.rx_rate + a.tx_rate).cmp(&(b.rx_rate + b.tx_rate))),
                 AppSort::Total => (a.lifetime_rx + a.lifetime_tx).cmp(&(b.lifetime_rx + b.lifetime_tx)),
+                AppSort::Rules => a.host_rules.cmp(&b.host_rules),
             };
             let by_name = lower(&a.name).cmp(&lower(&b.name));
             let order = if key == AppSort::Name { by_name } else { order };
@@ -792,6 +843,13 @@ impl Panel {
                     .w(px(COL_TOTAL))
                     .tooltip(tooltip("Everything the app has sent and received since faiawooru first saw it"))
                     .on_click(sort(AppSort::Total)),
+            )
+            .child(
+                column("sort-rules", "Rules", sorted(AppSort::Rules), true)
+                    .flex_none()
+                    .w(px(COL_RULES))
+                    .tooltip(tooltip("Destination rules: hosts the app has its own block or allow for"))
+                    .on_click(sort(AppSort::Rules)),
             )
             .child(
                 column("sort-access", "Access", sorted(AppSort::Access), true)
@@ -997,6 +1055,16 @@ impl Panel {
                     .tooltip(tooltip(format!("↓ {}   ↑ {}", bytes(app.lifetime_rx), bytes(app.lifetime_tx))))
                     .child(if lifetime > 0 { bytes(lifetime) } else { "–".into() }),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(COL_RULES))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(11.))
+                    .text_color(rgb(if app.host_rules > 0 { MUTED } else { FAINT }))
+                    .child(if app.host_rules > 0 { app.host_rules.to_string() } else { "–".into() }),
+            )
             .child(div().flex_none().w(px(COL_ACCESS)).flex().justify_end().child(access))
     }
 
@@ -1123,6 +1191,7 @@ impl Panel {
                     .gap_2()
                     .px(px(6.))
                     .rounded(px(6.))
+                    .group(COPY_ROW)
                     .hover(|s| s.bg(rgb(PANEL)))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(if through { ALLOW } else { DENY })))
                     .child(
@@ -1138,7 +1207,15 @@ impl Panel {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().text_size(px(12.)).truncate().child(destination.host.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(div().min_w_0().text_size(px(12.)).truncate().child(destination.host.clone()))
+                                    .child(copy_button(("dest-copy", (index << 16) | n), destination.host.clone())),
+                            )
                             .when(!addresses.is_empty(), |d| {
                                 d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).truncate().child(addresses))
                             }),
@@ -1349,6 +1426,174 @@ impl Panel {
             .flex_col()
             .child(self.request_filters(cx))
             .child(self.requests_header(cx))
+            .child(body)
+            .into_any_element()
+    }
+
+    // ---- destinations -------------------------------------------------------------------------------------------
+
+    fn sort_top(&mut self, key: TopSort, cx: &mut Context<Self>) {
+        self.top_sort = if self.top_sort.0 == key {
+            (key, !self.top_sort.1)
+        } else {
+            // Most first; names A→Z; newest first.
+            (key, !matches!(key, TopSort::Host | TopSort::App))
+        };
+        cx.notify();
+    }
+
+    fn visible_top(&self, cx: &App) -> Vec<TopDestination> {
+        let backend = self.backend.read(cx);
+        let query = self.query(cx);
+        let mut list: Vec<TopDestination> = backend
+            .top
+            .iter()
+            .flatten()
+            .filter(|d| match self.top_filter {
+                TopFilter::All => true,
+                TopFilter::Passed => d.attempts > d.blocked,
+                TopFilter::Blocked => d.blocked > 0,
+            })
+            .filter(|d| self.top_zone.is_none_or(|z| d.zone == z))
+            .filter(|d| {
+                query.is_empty()
+                    || lower(&d.host).contains(&query)
+                    || d.addresses.iter().any(|a| a.contains(&query))
+                    || lower(&d.name).contains(&query)
+                    || lower(&d.app.path).contains(&query)
+            })
+            .cloned()
+            .collect();
+        let (key, descending) = self.top_sort;
+        list.sort_by(|a, b| {
+            let order = match key {
+                TopSort::Hits => a.attempts.cmp(&b.attempts),
+                TopSort::Blocked => a.blocked.cmp(&b.blocked).then(a.attempts.cmp(&b.attempts)),
+                TopSort::Host => lower(&a.host).cmp(&lower(&b.host)).then(lower(&a.name).cmp(&lower(&b.name))),
+                TopSort::App => lower(&a.name).cmp(&lower(&b.name)).then(b.attempts.cmp(&a.attempts)),
+                TopSort::Last => a.last_ms.cmp(&b.last_ms),
+            };
+            if descending { order.reverse() } else { order }.then(a.host.cmp(&b.host)).then(a.name.cmp(&b.name))
+        });
+        list
+    }
+
+    fn top_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter = |id: &'static str, icon_name: Option<(&'static str, u32)>, label: &'static str, value: TopFilter| {
+            chip(id, icon_name, label, self.top_filter == value).on_click(cx.listener(move |this, _, _, cx| {
+                this.top_filter = value;
+                cx.notify();
+            }))
+        };
+        let mut row = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(12.))
+            .pb(px(6.))
+            .child(filter("top-all", None, "All", TopFilter::All))
+            .child(
+                filter("top-passed", Some(("allowed", ALLOW)), "Passed", TopFilter::Passed)
+                    .tooltip(tooltip("Got through at least once")),
+            )
+            .child(
+                filter("top-blocked", Some(("block", DENY)), "Blocked", TopFilter::Blocked)
+                    .tooltip(tooltip("Blocked at least once")),
+            )
+            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(BORDER)));
+        for (z, zone) in self.backend.read(cx).zones().into_iter().enumerate() {
+            let selected = self.top_zone == Some(zone);
+            row = row.child(
+                chip(("top-zone", z), Some((zone_icon(zone), LOCAL)), zone.short(), selected)
+                    .tooltip(tooltip(if selected {
+                        "Click to show every zone".to_string()
+                    } else {
+                        format!("Only {}", zone.label().to_lowercase())
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.top_zone = if selected { None } else { Some(zone) };
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+
+    fn top_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (key, descending) = self.top_sort;
+        let sorted = |k: TopSort| (key == k).then_some(descending);
+        let sort = |k: TopSort| {
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.sort_top(k, cx))
+        };
+        header_row()
+            .child(column("top-sort-host", "Destination", sorted(TopSort::Host), false).flex_1().on_click(sort(TopSort::Host)))
+            .child(
+                column("top-sort-app", "App", sorted(TopSort::App), false)
+                    .flex_none()
+                    .w(px(COL_APP))
+                    .on_click(sort(TopSort::App)),
+            )
+            .child(
+                column("top-sort-hits", "Hits", sorted(TopSort::Hits), true)
+                    .flex_none()
+                    .w(px(COL_HITS))
+                    .on_click(sort(TopSort::Hits)),
+            )
+            .child(
+                column("top-sort-blocked", "Blocked", sorted(TopSort::Blocked), true)
+                    .flex_none()
+                    .w(px(COL_BLOCKED))
+                    .on_click(sort(TopSort::Blocked)),
+            )
+            .child(
+                column("top-sort-last", "Last", sorted(TopSort::Last), true)
+                    .flex_none()
+                    .w(px(COL_LAST))
+                    .on_click(sort(TopSort::Last)),
+            )
+            .child(div().flex_none().w(px(COL_RULE)).flex().justify_center().text_color(rgb(FAINT)).child("Rule"))
+    }
+
+    fn destinations_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let loaded = self.backend.read(cx).top.as_ref().map(|t| !t.is_empty());
+        let icons = Rc::new(self.backend.read(cx).icons.clone());
+        let list = self.visible_top(cx);
+        // Bars against the busiest one in the whole list, so filtering doesn't rescale them.
+        let peak = self.backend.read(cx).top.iter().flatten().map(|d| d.attempts).max().unwrap_or(1).max(1);
+        let list = Rc::new(list);
+        let this = cx.entity().downgrade();
+        let body = if list.is_empty() {
+            empty(match loaded {
+                None => "Loading…",
+                Some(false) => "No destinations seen yet.",
+                Some(true) => "Nothing matches.",
+            })
+        } else {
+            let count = list.len();
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    uniform_list("top-destinations", count, move |range, _, _| {
+                        range.map(|i| top_row(i, &list[i], peak, &icons, this.clone())).collect::<Vec<_>>()
+                    })
+                    .track_scroll(self.top_scroll.clone())
+                    .size_full()
+                    .pl(px(6.))
+                    .pr(px(12.)),
+                )
+                .child(scrollbar(self.top_scroll.0.borrow().base_handle.clone(), self.top_drag.clone()))
+                .into_any_element()
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.top_filters(cx))
+            .child(self.top_header(cx))
             .child(body)
             .into_any_element()
     }
@@ -1671,11 +1916,182 @@ fn request_row(
         )
 }
 
+/// One app's destination in the top list: where, who, how often, how often blocked, when last, and the app's
+/// rule for it (block / follow the app / allow; for this app only).
+fn top_row(
+    index: usize,
+    d: &TopDestination,
+    peak: u64,
+    icons: &HashMap<String, Option<Arc<Image>>>,
+    panel: WeakEntity<Panel>,
+) -> impl IntoElement + use<> {
+    let color = match (d.blocked, d.attempts) {
+        (0, _) => ALLOW,
+        (b, a) if b >= a => DENY,
+        _ => ACCENT,
+    };
+    let state = match (d.blocked, d.attempts) {
+        (0, _) => "always got through",
+        (b, a) if b >= a => "always blocked",
+        _ => "sometimes blocked",
+    };
+    let mut detail = d.zone.label().to_string();
+    let addresses: Vec<&str> = d.addresses.iter().map(String::as_str).filter(|a| *a != d.host).collect();
+    if !addresses.is_empty() {
+        detail.push_str(" · ");
+        detail.push_str(&addresses.join(", "));
+    }
+    let mut toggles = icon_toggles();
+    for (k, (icon_name, toggle_color, value, tip)) in [
+        ("block", DENY, Some(Decision::Deny), format!("Block {} (and its subdomains) for {}", d.host, d.name)),
+        ("inherit", MUTED, None, format!("Follow {}'s rules for {}", d.name, d.zone.label())),
+        ("check", ALLOW, Some(Decision::Allow), format!("Allow {} (and its subdomains) for {}", d.host, d.name)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (app, host, panel) = (d.app.clone(), d.host.clone(), panel.clone());
+        toggles = toggles.child(
+            icon_toggle(("top-rule", index * 3 + k), icon_name, toggle_color, d.rule == value, tip).on_click(
+                move |_, _, cx| {
+                    let (app, host) = (app.clone(), host.clone());
+                    let _ = panel.update(cx, |this, cx| this.backend.update(cx, |b, cx| b.set_host_rule(app, host, value, cx)));
+                },
+            ),
+        );
+    }
+    let image = icons.get(&d.app.path).cloned().flatten();
+    let share = d.attempts as f32 / peak as f32;
+    let passed = if d.attempts == 0 { 0. } else { (d.attempts - d.blocked.min(d.attempts)) as f32 / d.attempts as f32 };
+    div()
+        .id(("top", index))
+        .w_full()
+        .h(px(REQUEST_ROW))
+        .flex()
+        .items_center()
+        .gap_3()
+        .px(px(8.))
+        .rounded(px(6.))
+        .group(COPY_ROW)
+        .hover(|s| s.bg(rgb(PANEL)))
+        .child(
+            div()
+                .id(("top-host", index))
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .tooltip(tooltip(format!("{} → {}: {state}", d.name, d.host)))
+                .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(color)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .min_w_0()
+                                .child(div().min_w_0().text_size(px(12.)).truncate().child(d.host.clone()))
+                                .child(copy_button(("top-copy", index), d.host.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .child(icon(zone_icon(d.zone), 11., FAINT))
+                                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id(("top-app", index))
+                .flex_none()
+                .w(px(COL_APP))
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .tooltip(tooltip(d.app.path.clone()))
+                .child(app_icon(image, &d.name, 16.))
+                .child(div().min_w_0().truncate().text_size(px(12.)).child(d.name.clone())),
+        )
+        .child(
+            // The count, over a bar against the busiest destination: green for what got through, red for blocked.
+            div()
+                .flex_none()
+                .w(px(COL_HITS))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(3.))
+                .child(div().text_size(px(12.)).child(count(d.attempts)))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgb(RAISED))
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(share.max(0.03)))
+                                .rounded_full()
+                                .flex()
+                                .overflow_hidden()
+                                .child(div().h_full().w(relative(passed)).bg(rgb(ALLOW)))
+                                .child(div().h_full().flex_1().bg(rgb(DENY))),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(COL_BLOCKED))
+                .flex()
+                .justify_end()
+                .text_size(px(12.))
+                .text_color(rgb(if d.blocked > 0 { DENY } else { FAINT }))
+                .child(if d.blocked > 0 { count(d.blocked) } else { "–".to_string() }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(COL_LAST))
+                .flex()
+                .justify_end()
+                .text_size(px(11.))
+                .text_color(rgb(FAINT))
+                .child(if d.last_ms > 0 { ago(d.last_ms) } else { "–".to_string() }),
+        )
+        .child(div().flex_none().w(px(COL_RULE)).flex().justify_center().child(toggles))
+}
+
+/// A count, short: 513, 12.4k, 3.1M.
+fn count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
+        10_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.view {
             View::Apps => self.apps(cx),
             View::Requests => self.requests(cx),
+            View::Destinations => self.destinations_view(cx),
             View::Settings => self.settings(cx),
         };
         let search_focus = self.search.read(cx).focus.clone();

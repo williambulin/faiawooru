@@ -21,6 +21,7 @@
 //! | PUT    | `/autostart`         | [`SetAutostart`]                   | [`Status`]           |
 //! | PUT    | `/stall`             | [`SetStall`]                       | [`Status`]           |
 //! | GET    | `/destinations`      | `?path=<exe>&service=<name>`       | `Vec<`[`Destination`]`>` |
+//! | GET    | `/destinations/top`  |                                    | `Vec<`[`TopDestination`]`>` |
 //! | PUT    | `/destinations`      | [`SetHostRule`]                    | `Vec<`[`Destination`]`>` |
 //! | GET    | `/icon`              | `?path=<executable>`               | PNG / SVG bytes      |
 //! | POST   | `/shutdown`          |                                    | `()`                 |
@@ -35,7 +36,8 @@ pub const DEFAULT_PORT: u16 = 47390;
 /// 1: the first API (also what a backend without the field reports). 2: autostart, icons, stall, lifetime usage,
 /// destinations and destination rules, local-only rules, prompt choices. 3: `Choice::Skip`; AllowHost / BlockHost
 /// only set the destination rule. 4: zones: per-zone modes (`PUT /modes`) and per-app, per-zone rules.
-pub const API_VERSION: u32 = 4;
+/// 5: `GET /destinations/top`.
+pub const API_VERSION: u32 = 5;
 
 /// Seconds of history the backend keeps per app and per interface.
 pub const HISTORY_SECONDS: usize = 600;
@@ -375,6 +377,23 @@ pub struct Destination {
     pub zone: Zone,
 }
 
+/// One app's destination, for the top-destinations list (one entry per app and host).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TopDestination {
+    pub app: AppId,
+    pub name: String,
+    pub host: String,
+    /// The addresses seen for it (a few).
+    pub addresses: Vec<String>,
+    pub zone: Zone,
+    /// Connection attempts; `blocked` of them were blocked.
+    pub attempts: u64,
+    pub blocked: u64,
+    pub last_ms: u64,
+    /// The app's rule for this destination; `None` follows the app.
+    pub rule: Option<Decision>,
+}
+
 fn internet() -> Zone {
     Zone::Internet
 }
@@ -642,6 +661,10 @@ mod client {
 
         pub fn answer(&self, prompt: u64, choice: Choice) -> Result<()> {
             self.send("POST", &format!("/prompts/{prompt}"), Answer { choice })
+        }
+
+        pub fn top_destinations(&self) -> Result<Vec<TopDestination>> {
+            self.get("/destinations/top")
         }
 
         pub fn destinations(&self, app: &AppId) -> Result<Vec<Destination>> {

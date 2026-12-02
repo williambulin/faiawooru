@@ -873,6 +873,36 @@ impl Engine {
         list
     }
 
+    /// Every app's destinations (one entry per app and host), most attempts first.
+    pub fn top_destinations(&self) -> Vec<TopDestination> {
+        let state = self.lock();
+        let mut list = Vec::new();
+        for usage in state.usage.values() {
+            let rules = state.host_rules.get(&usage.app);
+            let name = state.names.get(&usage.app).cloned().unwrap_or_else(|| usage.name.clone());
+            for seen in &usage.destinations {
+                list.push(TopDestination {
+                    app: usage.app.clone(),
+                    name: name.clone(),
+                    host: seen.host.clone(),
+                    addresses: seen.addresses.clone(),
+                    zone: seen
+                        .addresses
+                        .last()
+                        .or(Some(&seen.host))
+                        .and_then(|a| a.parse::<IpAddr>().ok())
+                        .map_or(Zone::Internet, |a| state.zone(a)),
+                    attempts: seen.attempts,
+                    blocked: seen.blocked,
+                    last_ms: seen.last_ms,
+                    rule: rules.and_then(|r| r.get(&seen.host).copied()),
+                });
+            }
+        }
+        list.sort_by(|a, b| b.attempts.cmp(&a.attempts).then(a.host.cmp(&b.host)).then(a.name.cmp(&b.name)));
+        list
+    }
+
     pub fn set_host_rule(&self, app: AppId, host: String, decision: Option<Decision>) -> Vec<Destination> {
         {
             let mut state = self.lock();

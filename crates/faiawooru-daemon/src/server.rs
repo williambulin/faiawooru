@@ -107,6 +107,7 @@ fn handle(engine: &Engine, token: &str, stop: &AtomicBool, mut request: HttpRequ
                 Err(e) => error(request, 404, e),
             }
         }
+        (Method::Get, "/destinations/top") => reply(request, 200, engine.top_destinations()),
         (Method::Get, "/destinations") => match param("path") {
             Some(path) => {
                 let app = AppId { path, service: param("service").filter(|s| !s.is_empty()) };

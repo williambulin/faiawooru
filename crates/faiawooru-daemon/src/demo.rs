@@ -29,6 +29,8 @@ pub fn start(engine: Arc<Engine>) {
                     ("34.107.221.82", "detectportal.firefox.com"),
                     ("192.168.1.1", "router.lan"),
                     ("100.101.12.7", "homeserver.tail1234.ts.net"),
+                    // Also one of Discord's: a destination shared by two apps.
+                    ("34.120.195.249", "sentry.io"),
                 ],
                 ZoneRules { lan: allow, tailnet: allow, internet: allow },
             ),

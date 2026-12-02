@@ -2,7 +2,7 @@
 //! latest answers in a GPUI entity the windows observe. Also starts the backend when nothing answers.
 
 use faiawooru_api::{
-    AppId, Choice, Client, ClientError, Decision, Destination, Prompt, Request, Status, Traffic, Zone, ZoneMode,
+    AppId, Choice, Client, ClientError, Decision, Destination, TopDestination, Prompt, Request, Status, Traffic, Zone, ZoneMode,
     ZoneModes, ZoneRules,
 };
 use gpui::*;
@@ -48,6 +48,9 @@ pub struct Backend {
     pub destination_errors: HashMap<AppId, String>,
     /// Destination rules set from the request list this session, to show them there: (app, host) → decision.
     pub host_decisions: HashMap<(AppId, String), Decision>,
+    /// Every destination by host, polled while a panel shows them (`watch_top`).
+    pub top: Option<Vec<TopDestination>>,
+    pub watch_top: bool,
     started_daemon: bool,
     _poll: Task<()>,
 }
@@ -58,19 +61,21 @@ struct Poll {
     prompts: Option<Vec<Prompt>>,
     requests: Option<Vec<Request>>,
     destinations: Vec<(AppId, Vec<Destination>)>,
+    top: Option<Vec<TopDestination>>,
 }
 
 impl Backend {
     pub fn new(token: String, cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Some((client, interface, after, expanded)) = this
+                let Some((client, interface, after, expanded, watch_top)) = this
                     .read_with(cx, |b, _| {
                         (
                             b.client.clone(),
                             b.interface.clone(),
                             b.requests.back().map(|r| r.id).unwrap_or(0),
                             b.expanded.iter().cloned().collect::<Vec<_>>(),
+                            b.watch_top,
                         )
                     })
                     .ok()
@@ -82,7 +87,14 @@ impl Backend {
                     .spawn(async move {
                         let status = client.status();
                         if status.is_err() {
-                            return Poll { status, traffic: None, prompts: None, requests: None, destinations: Vec::new() };
+                            return Poll {
+                                status,
+                                traffic: None,
+                                prompts: None,
+                                requests: None,
+                                destinations: Vec::new(),
+                                top: None,
+                            };
                         }
                         Poll {
                             status,
@@ -93,6 +105,7 @@ impl Backend {
                                 .into_iter()
                                 .filter_map(|app| client.destinations(&app).ok().map(|d| (app, d)))
                                 .collect(),
+                            top: watch_top.then(|| client.top_destinations().ok()).flatten(),
                         }
                     })
                     .await;
@@ -124,6 +137,8 @@ impl Backend {
             destinations: HashMap::new(),
             destination_errors: HashMap::new(),
             host_decisions: HashMap::new(),
+            top: None,
+            watch_top: false,
             started_daemon: port.is_some(),
             _poll: poll,
         }
@@ -181,6 +196,9 @@ impl Backend {
         }
         if let Some(prompts) = poll.prompts {
             self.prompts = prompts;
+        }
+        if let Some(top) = poll.top {
+            self.top = Some(top);
         }
         for (app, destinations) in poll.destinations {
             if self.expanded.contains(&app) {
@@ -402,6 +420,9 @@ impl Backend {
             for destination in list.iter_mut().filter(|d| d.host == host) {
                 destination.rule = decision;
             }
+        }
+        for destination in self.top.iter_mut().flatten().filter(|d| d.app == app && d.host == host) {
+            destination.rule = decision;
         }
         let key = app.clone();
         self.act(cx, move |c| c.set_host_rule(app, host, decision), move |b, list, _| {

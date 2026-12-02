@@ -119,6 +119,29 @@ pub fn icon(name: &str, size: f32, color: u32) -> Svg {
     svg().flex_none().path(format!("icons/{name}.svg")).size(px(size)).text_color(rgb(color))
 }
 
+/// The group name for rows with a [`copy_button`]: it shows while the row is hovered.
+pub const COPY_ROW: &str = "copy-row";
+
+/// A small button that puts `text` on the clipboard; hidden until its [`COPY_ROW`] row is hovered.
+pub fn copy_button(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
+    let tip = format!("Copy {text}");
+    div()
+        .id(id)
+        .flex_none()
+        .p(px(3.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .opacity(0.)
+        .group_hover(COPY_ROW, |s| s.opacity(1.))
+        .hover(|s| s.bg(rgb(RAISED)))
+        .tooltip(tooltip(tip))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
+        .child(icon("copy", 11., MUTED))
+}
+
 /// A tab in a row of tabs, with an icon before its label.
 pub fn icon_tab(id: impl Into<ElementId>, icon_name: &str, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
