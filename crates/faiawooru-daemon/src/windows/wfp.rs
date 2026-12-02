@@ -2,8 +2,11 @@
 //! enforcing, all on the outbound ALE connect layers (TCP connects and the first packet of UDP flows).
 //!
 //! Within the sublayer the heaviest matching filter decides:
-//! 15 loopback (permit) > 12 destination rules (app + remote address) > 11 local networks for "local only" apps
-//! (permit) > 10 app rules > 1 everything else (block, while enforcing).
+//! 15 loopback (permit) > 14 destination rules (app + remote address) > 13 app rules for the tailnet's ranges >
+//! 12 the tailnet's mode > 11 app rules for the LAN's ranges > 10 the LAN's mode > 9 app rules for the internet
+//! (any address: the zones above caught theirs already) > 1 the internet's mode (block, unless it allows).
+//! The tailnet filters sit above the LAN ones because fc00::/7 contains the tailnet's IPv6 range; without a
+//! Tailscale adapter there are none, and tailnet addresses fall through to the internet.
 //! Destination rules for host names cover the addresses seen in DNS answers for them; new answers re-apply.
 //!
 //! Everything is added through a *dynamic* session: when the daemon exits, crashes or is killed, the Base
@@ -13,7 +16,7 @@
 
 use super::Procs;
 use crate::engine::{Engine, Policy};
-use faiawooru_api::{Action, AppId, Decision, LOCAL_NETWORKS, Mode, Protocol};
+use faiawooru_api::{Action, AppId, Decision, LAN_NETWORKS, Protocol, TAILNET_NETWORKS, Zone, ZoneMode};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, mpsc};
@@ -29,11 +32,30 @@ pub const SUBLAYER_KEY: GUID = GUID::from_u128(0x3f6e1b7a_5c2d_4e8f_9a41_7d2c8b0
 
 const LAYERS: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6];
 
-const WEIGHT_CATCH_ALL: u8 = 1;
-const WEIGHT_RULE: u8 = 10;
-const WEIGHT_LOCAL: u8 = 11;
-const WEIGHT_HOST: u8 = 12;
+const WEIGHT_INTERNET_MODE: u8 = 1;
+const WEIGHT_INTERNET_RULE: u8 = 9;
+const WEIGHT_LAN_MODE: u8 = 10;
+const WEIGHT_LAN_RULE: u8 = 11;
+const WEIGHT_TAILNET_MODE: u8 = 12;
+const WEIGHT_TAILNET_RULE: u8 = 13;
+const WEIGHT_HOST: u8 = 14;
 const WEIGHT_LOOPBACK: u8 = 15;
+
+/// The networks of the zones matched by address, with their (rule, mode) weights; the internet is the rest.
+fn zone_networks(zone: Zone) -> (&'static [(&'static str, u8)], u8, u8) {
+    match zone {
+        Zone::Lan => (LAN_NETWORKS, WEIGHT_LAN_RULE, WEIGHT_LAN_MODE),
+        Zone::Tailnet => (TAILNET_NETWORKS, WEIGHT_TAILNET_RULE, WEIGHT_TAILNET_MODE),
+        Zone::Internet => (&[], WEIGHT_INTERNET_RULE, WEIGHT_INTERNET_MODE),
+    }
+}
+
+fn action_for(decision: Decision) -> (FWP_ACTION_TYPE, &'static str) {
+    match decision {
+        Decision::Allow => (FWP_ACTION_PERMIT, "allow"),
+        Decision::Deny => (FWP_ACTION_BLOCK, "block"),
+    }
+}
 
 pub struct Wfp {
     engine: HANDLE,
@@ -105,32 +127,58 @@ impl Wfp {
             for layer in LAYERS {
                 let v6 = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V6;
                 added.push(self.add_loopback(layer)?);
-                for (app, decision) in &policy.rules {
-                    // A rule for an app that's gone (uninstalled) must not take the others down.
-                    let mut add = |remote: Remote, action, weight, what: &str| {
-                        match self.add_app_filter(layer, app, remote, action, weight, what, procs) {
-                            Ok(id) => added.push(id),
-                            Err(e) => log!("skipping a rule for {app}: {e}"),
-                        }
+                let zones: Vec<Zone> = Zone::ALL.into_iter().filter(|z| *z != Zone::Tailnet || policy.tailnet).collect();
+                // This family's networks of a zone.
+                let networks = |zone: Zone| -> Vec<Remote> {
+                    zone_networks(zone)
+                        .0
+                        .iter()
+                        .filter_map(|(network, prefix)| {
+                            let address = network.parse::<IpAddr>().ok()?;
+                            (address.is_ipv6() == v6).then_some(Remote::Network(address, *prefix))
+                        })
+                        .collect()
+                };
+                // Each zone's mode, for every app.
+                for &zone in &zones {
+                    let (_, _, weight) = zone_networks(zone);
+                    let (action, what) = match policy.modes.get(zone) {
+                        ZoneMode::Allow => (FWP_ACTION_PERMIT, "allow"),
+                        ZoneMode::Block | ZoneMode::Ask => (FWP_ACTION_BLOCK, "block"),
                     };
-                    match decision {
-                        Decision::Allow => add(Remote::Any, FWP_ACTION_PERMIT, WEIGHT_RULE, "allow"),
-                        Decision::Deny => add(Remote::Any, FWP_ACTION_BLOCK, WEIGHT_RULE, "block"),
-                        Decision::Local => {
-                            for (network, prefix) in LOCAL_NETWORKS {
-                                let Ok(address) = network.parse::<IpAddr>() else { continue };
-                                if address.is_ipv6() == v6 {
-                                    add(Remote::Network(address, *prefix), FWP_ACTION_PERMIT, WEIGHT_LOCAL, "allow local");
-                                }
+                    let name = format!("{what}: {}", zone.label());
+                    if zone == Zone::Internet {
+                        // Unmatched traffic goes through anyway, so allowing needs no filter.
+                        if action == FWP_ACTION_BLOCK {
+                            added.push(self.add_filter(layer, &name, action, weight, &mut [])?);
+                        }
+                    } else {
+                        for remote in networks(zone) {
+                            added.push(self.add_remote_filter(layer, &name, remote, action, weight)?);
+                        }
+                    }
+                }
+                // Each app's rules per zone.
+                for (app, rules) in &policy.rules {
+                    for &zone in &zones {
+                        let Some(decision) = rules.get(zone) else { continue };
+                        let (_, weight, _) = zone_networks(zone);
+                        let (action, what) = action_for(decision);
+                        let what = format!("{what} {}", zone.label());
+                        let remotes = if zone == Zone::Internet { vec![Remote::Any] } else { networks(zone) };
+                        for remote in remotes {
+                            // A rule for an app that's gone (uninstalled) must not take the others down.
+                            match self.add_app_filter(layer, app, remote, action, weight, &what, procs) {
+                                Ok(id) => added.push(id),
+                                Err(e) => log!("skipping a rule for {app}: {e}"),
                             }
-                            add(Remote::Any, FWP_ACTION_BLOCK, WEIGHT_RULE, "block non-local");
                         }
                     }
                 }
                 for (app, addresses, decision) in &policy.hosts {
                     let (action, what) = match decision {
                         Decision::Deny => (FWP_ACTION_BLOCK, "block destination"),
-                        _ => (FWP_ACTION_PERMIT, "allow destination"),
+                        Decision::Allow => (FWP_ACTION_PERMIT, "allow destination"),
                     };
                     for address in addresses.iter().filter(|a| a.is_ipv6() == v6) {
                         match self.add_app_filter(layer, app, Remote::Address(*address), action, WEIGHT_HOST, what, procs) {
@@ -138,9 +186,6 @@ impl Wfp {
                             Err(e) => log!("skipping a destination rule for {app}: {e}"),
                         }
                     }
-                }
-                if policy.mode == Mode::Enforce {
-                    added.push(self.add_filter(layer, "block everything else", FWP_ACTION_BLOCK, WEIGHT_CATCH_ALL, &mut [])?);
                 }
             }
             Ok(added)
@@ -203,7 +248,32 @@ impl Wfp {
             condition.conditionValue.Anonymous.sd = sd.blob();
             conditions.push(condition);
         }
-        // The remote address condition; its values must outlive FwpmFilterAdd0.
+        // app_id and service_sd back the conditions: alive until the filter is added.
+        self.add_with_remote(layer, &format!("{what} {app}"), conditions, remote, action, weight)
+    }
+
+    /// A filter for every app, on the remote side only.
+    fn add_remote_filter(
+        &self,
+        layer: GUID,
+        what: &str,
+        remote: Remote,
+        action: FWP_ACTION_TYPE,
+        weight: u8,
+    ) -> Result<u64, String> {
+        self.add_with_remote(layer, what, Vec::new(), remote, action, weight)
+    }
+
+    /// Adds `conditions` plus one on the remote address, whose values must outlive FwpmFilterAdd0 (so here).
+    fn add_with_remote(
+        &self,
+        layer: GUID,
+        what: &str,
+        mut conditions: Vec<FWPM_FILTER_CONDITION0>,
+        remote: Remote,
+        action: FWP_ACTION_TYPE,
+        weight: u8,
+    ) -> Result<u64, String> {
         let mut v6_address = FWP_BYTE_ARRAY16::default();
         let mut v4_network = FWP_V4_ADDR_AND_MASK::default();
         let mut v6_network = FWP_V6_ADDR_AND_MASK::default();
@@ -244,8 +314,7 @@ impl Wfp {
                 format!(" → {a}/{prefix}")
             }
         };
-        let name = format!("{what} {app}{target}");
-        self.add_filter(layer, &name, action, weight, &mut conditions)
+        self.add_filter(layer, &format!("{what}{target}"), action, weight, &mut conditions)
     }
 
     fn add_filter(

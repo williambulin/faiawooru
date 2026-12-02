@@ -1,4 +1,4 @@
-//! Everything the backend knows, independent of the platform: rules and the mode (persisted), per-app and
+//! Everything the backend knows, independent of the platform: rules and the zone modes (persisted), per-app and
 //! per-interface traffic history, the request log, pending prompts and a small DNS cache.
 //!
 //! Platform backends feed it events (`traffic`, `connection`, `dns`) from their own threads, ask it for
@@ -31,8 +31,10 @@ pub trait Backend: Send + Sync {
 /// connection through `Engine::verdict` instead).
 #[allow(dead_code)]
 pub struct Policy {
-    pub mode: Mode,
-    pub rules: HashMap<AppId, Decision>,
+    pub modes: ZoneModes,
+    /// Whether the tailnet zone is active: without it, tailnet addresses are part of the internet.
+    pub tailnet: bool,
+    pub rules: HashMap<AppId, ZoneRules>,
     /// Destination rules, with the addresses their host covers right now (from the DNS answers seen).
     pub hosts: Vec<(AppId, Vec<IpAddr>, Decision)>,
 }
@@ -55,14 +57,6 @@ fn name_matches(host: &str, name: &str) -> bool {
     name == host || name.ends_with(&format!(".{host}"))
 }
 
-/// Whether `decision` lets a connection to `remote` through.
-fn permits(decision: Decision, remote: IpAddr) -> bool {
-    match decision {
-        Decision::Allow => true,
-        Decision::Deny => false,
-        Decision::Local => is_local(remote),
-    }
-}
 const MAX_DNS: usize = 20000;
 /// Seconds without traffic or rule after which an app disappears from the list.
 const FORGET_AFTER_MS: u64 = HISTORY_SECONDS as u64 * 1000;
@@ -148,7 +142,9 @@ struct InterfaceStats {
 
 #[derive(Default)]
 struct State {
-    mode: Mode,
+    modes: ZoneModes,
+    /// A Tailscale adapter is present, so the tailnet zone is active.
+    tailnet: bool,
     stall: bool,
     /// Cached: asking the OS takes a process launch.
     autostart: Option<bool>,
@@ -163,7 +159,7 @@ struct State {
     /// A DNS answer gave a ruled host a new address: the firewall needs it (done on the next tick).
     reapply_pending: bool,
     ticks: u64,
-    rules: HashMap<AppId, Decision>,
+    rules: HashMap<AppId, ZoneRules>,
     names: HashMap<AppId, String>,
     apps: HashMap<AppId, AppStats>,
     interfaces: Vec<InterfaceStats>,
@@ -181,11 +177,15 @@ struct State {
 }
 
 impl State {
-    /// The app's own rule (a rule for a whole executable also covers its services).
-    fn app_rule(&self, app: &AppId) -> Option<Decision> {
-        self.rules.get(app).copied().or_else(|| {
-            app.service.as_ref().and_then(|_| self.rules.get(&AppId::exe(app.path.clone())).copied())
+    /// The app's own rule for `zone` (a rule for a whole executable also covers its services).
+    fn app_rule(&self, app: &AppId, zone: Zone) -> Option<Decision> {
+        self.rules.get(app).and_then(|r| r.get(zone)).or_else(|| {
+            app.service.as_ref().and_then(|_| self.rules.get(&AppId::exe(app.path.clone())).and_then(|r| r.get(zone)))
         })
+    }
+
+    fn zone(&self, remote: IpAddr) -> Zone {
+        zone_of(remote, self.tailnet)
     }
 
     /// The most specific destination rule of the app (or its executable) covering `remote`.
@@ -202,11 +202,20 @@ impl State {
         })
     }
 
-    /// (allowed, decided by a rule)
+    /// (allowed, to be asked about): the most specific destination rule, else the app's rule for the zone, else
+    /// the zone's mode.
     fn verdict(&self, app: &AppId, remote: IpAddr) -> (bool, bool) {
-        match self.host_rule(app, remote).or_else(|| self.app_rule(app)) {
-            Some(decision) => (permits(decision, remote), true),
-            None => (self.mode == Mode::AllowAll, false),
+        if remote.is_loopback() {
+            return (true, false);
+        }
+        let zone = self.zone(remote);
+        match self.host_rule(app, remote).or_else(|| self.app_rule(app, zone)) {
+            Some(decision) => (decision == Decision::Allow, false),
+            None => match self.modes.get(zone) {
+                ZoneMode::Allow => (true, false),
+                ZoneMode::Block => (false, false),
+                ZoneMode::Ask => (false, true),
+            },
         }
     }
 }
@@ -220,8 +229,9 @@ pub struct Engine {
 impl Engine {
     pub fn new(store: Store) -> Self {
         let saved = store.load();
+        let rules = saved.rules();
         let state = State {
-            mode: saved.mode,
+            modes: saved.modes(),
             stall: saved.stall,
             autostart: crate::autostart::enabled(),
             usage: store.load_usage().into_iter().map(|u| (u.app.clone(), u)).collect(),
@@ -233,8 +243,8 @@ impl Engine {
                 map
             },
             blocked: VecDeque::from(vec![0; HISTORY_SECONDS]),
-            rules: saved.rules.iter().map(|r| (r.app.clone(), r.decision)).collect(),
-            names: saved.rules.iter().map(|r| (r.app.clone(), r.name.clone())).collect(),
+            rules: rules.iter().map(|r| (r.app.clone(), r.zones)).collect(),
+            names: rules.iter().map(|r| (r.app.clone(), r.name.clone())).collect(),
             next_request: 1,
             next_prompt: 1,
             ..Default::default()
@@ -264,7 +274,7 @@ impl Engine {
     }
 
     /// Whether a new connection from `app` to `remote` may go out right now: the most specific destination rule,
-    /// else the app's rule, else the mode.
+    /// else the app's rule for the zone, else the zone's mode.
     pub fn verdict(&self, app: &AppId, remote: IpAddr) -> bool {
         self.lock().verdict(app, remote).0
     }
@@ -383,6 +393,7 @@ impl Engine {
         if !duplicate {
             let id = state.next_request;
             state.next_request += 1;
+            let zone = state.zone(remote);
             state.requests.push_back(Request {
                 id,
                 time_ms: now,
@@ -395,14 +406,16 @@ impl Engine {
                 host: host.clone(),
                 interface,
                 action,
+                zone,
             });
             if state.requests.len() > MAX_REQUESTS {
                 state.requests.pop_front();
             }
         }
 
-        let undecided = !state.verdict(app, remote).1;
-        if action == Action::Blocked && state.mode == Mode::Enforce && undecided && !state.skipped.contains(app) {
+        let ask = state.verdict(app, remote).1;
+        if action == Action::Blocked && ask && !state.skipped.contains(app) {
+            let zone = state.zone(remote);
             if let Some(prompt) = state.prompts.iter_mut().find(|p| p.app == *app) {
                 prompt.attempts += 1;
             } else {
@@ -418,6 +431,7 @@ impl Engine {
                     remote: remote.to_string(),
                     port,
                     host,
+                    zone,
                     attempts: 1,
                 });
             }
@@ -497,6 +511,13 @@ impl Engine {
             };
             (rank(a.info.kind), &a.info.name).cmp(&(rank(b.info.kind), &b.info.name))
         });
+        let tailnet = next.iter().any(|i| i.info.up && i.info.name.to_lowercase().contains("tailscale"));
+        if tailnet != state.tailnet {
+            log!("tailnet zone: {}", if tailnet { "active" } else { "inactive" });
+            state.tailnet = tailnet;
+            state.reapply_pending = true;
+            state.prompts.clear();
+        }
         state.interfaces = next;
         state.local_addresses = local_addresses;
     }
@@ -556,7 +577,7 @@ impl Engine {
                     }
                 }
             }
-            Policy { mode: state.mode, rules: state.rules.clone(), hosts }
+            Policy { modes: state.modes, tailnet: state.tailnet, rules: state.rules.clone(), hosts }
         };
         let result = match self.backend() {
             Some(backend) => backend.apply(&policy),
@@ -573,13 +594,13 @@ impl Engine {
         let rules = state
             .rules
             .iter()
-            .map(|(app, decision)| Rule {
+            .map(|(app, zones)| Rule {
                 app: app.clone(),
                 name: state.names.get(app).cloned().unwrap_or_else(|| app.file_name().to_string()),
-                decision: *decision,
+                zones: *zones,
             })
             .collect();
-        let (mode, stall) = (state.mode, state.stall);
+        let (modes, stall) = (state.modes, state.stall);
         let host_rules = state
             .host_rules
             .iter()
@@ -588,12 +609,16 @@ impl Engine {
             })
             .collect();
         drop(state);
-        self.store.save(mode, rules, stall, host_rules);
+        self.store.save(modes, rules, stall, host_rules);
     }
 
-    /// `--demo`: pretend to enforce, so blocked attempts turn into prompts (the backend still blocks nothing).
+    /// `--demo`: pretend to enforce (ask in every zone), so blocked attempts turn into prompts (the backend still
+    /// blocks nothing).
     pub fn demo_enforce(&self) {
-        self.lock().mode = Mode::Enforce;
+        let mut state = self.lock();
+        if state.modes == ZoneModes::default() {
+            state.modes = ZoneModes::all(ZoneMode::Ask);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -611,7 +636,8 @@ impl Engine {
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
             api: API_VERSION,
-            mode: state.mode,
+            modes: state.modes,
+            tailnet: state.tailnet,
             capabilities,
             interfaces: state.interfaces.iter().map(|i| i.info.clone()).collect(),
             pending_prompts: state.prompts.len(),
@@ -621,20 +647,20 @@ impl Engine {
         }
     }
 
-    pub fn set_mode(&self, mode: Mode) -> Result<Status, String> {
-        if mode == Mode::Enforce && !self.backend().is_some_and(|b| b.capabilities().can_block) {
-            return Err("this backend can't block connections, so it can't enforce".into());
+    pub fn set_zone_mode(&self, zone: Zone, mode: ZoneMode) -> Result<Status, String> {
+        if mode != ZoneMode::Allow && !self.backend().is_some_and(|b| b.capabilities().can_block) {
+            return Err("this backend can't block connections".into());
         }
         {
             let mut state = self.lock();
-            if state.mode == mode {
+            if state.modes.get(zone) == mode {
                 drop(state);
                 return Ok(self.status());
             }
-            log!("mode: {mode:?}");
-            state.mode = mode;
-            if mode == Mode::AllowAll {
-                state.prompts.clear();
+            log!("{zone:?}: {mode:?}");
+            state.modes.set(zone, mode);
+            if mode != ZoneMode::Ask {
+                state.prompts.retain(|p| p.zone != zone);
             }
         }
         self.save();
@@ -695,7 +721,7 @@ impl Engine {
                 Some(AppTraffic {
                     app: app.clone(),
                     name: stats.name.clone(),
-                    rule: state.rules.get(app).copied(),
+                    rules: state.rules.get(app).copied().unwrap_or_default(),
                     rx_rate,
                     tx_rate,
                     rx_total: history.rx.iter().sum(),
@@ -724,7 +750,7 @@ impl Engine {
                             .cloned()
                             .or_else(|| usage.map(|u| u.name.clone()))
                             .unwrap_or_else(|| app.file_name().to_string()),
-                        rule: state.rules.get(app).copied(),
+                        rules: state.rules.get(app).copied().unwrap_or_default(),
                         lifetime_rx: usage.map_or(0, |u| u.rx),
                         lifetime_tx: usage.map_or(0, |u| u.tx),
                         rx_rate: 0,
@@ -787,9 +813,13 @@ impl Engine {
             (prompt, host)
         };
         match choice {
-            Choice::AllowAll => drop(self.set_rule(prompt.app, Some(Decision::Allow))),
-            Choice::AllowLocal => drop(self.set_rule(prompt.app, Some(Decision::Local))),
-            Choice::BlockAll => drop(self.set_rule(prompt.app, Some(Decision::Deny))),
+            Choice::AllowAll => drop(self.set_rules(prompt.app, ZoneRules::all(Some(Decision::Allow)))),
+            Choice::AllowOnly(zone) => {
+                let mut rules = ZoneRules::all(Some(Decision::Deny));
+                rules.set(zone, Some(Decision::Allow));
+                drop(self.set_rules(prompt.app, rules))
+            }
+            Choice::BlockAll => drop(self.set_rules(prompt.app, ZoneRules::all(Some(Decision::Deny)))),
             // Only the destination: the app itself stays undecided, so somewhere new is asked about again.
             Choice::AllowHost => drop(self.set_host_rule(prompt.app, host, Some(Decision::Allow))),
             Choice::BlockHost => drop(self.set_host_rule(prompt.app, host, Some(Decision::Deny))),
@@ -816,6 +846,12 @@ impl Engine {
                         blocked: d.blocked,
                         last_ms: d.last_ms,
                         rule: rules.and_then(|r| r.get(&d.host).copied()),
+                        zone: d
+                            .addresses
+                            .last()
+                            .or(Some(&d.host))
+                            .and_then(|a| a.parse::<IpAddr>().ok())
+                            .map_or(Zone::Internet, |a| state.zone(a)),
                     })
                     .collect()
             })
@@ -829,6 +865,7 @@ impl Engine {
                     blocked: 0,
                     last_ms: 0,
                     rule: Some(*decision),
+                    zone: host.parse::<IpAddr>().map_or(Zone::Internet, |a| state.zone(a)),
                 });
             }
         }
@@ -866,32 +903,38 @@ impl Engine {
         let mut rules: Vec<Rule> = state
             .rules
             .iter()
-            .map(|(app, decision)| Rule {
+            .map(|(app, zones)| Rule {
                 app: app.clone(),
                 name: state.names.get(app).cloned().unwrap_or_else(|| app.file_name().to_string()),
-                decision: *decision,
+                zones: *zones,
             })
             .collect();
         rules.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         rules
     }
 
-    pub fn set_rule(&self, app: AppId, decision: Option<Decision>) -> Vec<Rule> {
+    /// The app's rule for `zone`, or for every zone when `None`.
+    pub fn set_rule(&self, app: AppId, zone: Option<Zone>, decision: Option<Decision>) -> Vec<Rule> {
+        let mut rules = self.lock().rules.get(&app).copied().unwrap_or_default();
+        match zone {
+            Some(zone) => rules.set(zone, decision),
+            None => rules = ZoneRules::all(decision),
+        }
+        self.set_rules(app, rules)
+    }
+
+    fn set_rules(&self, app: AppId, rules: ZoneRules) -> Vec<Rule> {
         let name = self.name_for(&app);
         {
             let mut state = self.lock();
-            log!("rule: {app} ({name}) → {decision:?}");
-            match decision {
-                Some(d) => {
-                    state.rules.insert(app.clone(), d);
-                }
-                None => {
-                    state.rules.remove(&app);
-                }
+            log!("rule: {app} ({name}) → {rules:?}");
+            if rules.is_empty() {
+                state.rules.remove(&app);
+            } else {
+                state.rules.insert(app.clone(), rules);
             }
-            // Deciding about an app answers its prompt too.
-            let covered: HashSet<AppId> = state.rules.keys().cloned().collect();
-            state.prompts.retain(|p| !covered.contains(&p.app));
+            // Deciding about an app in a zone answers its prompt about that zone.
+            state.prompts.retain(|p| !(p.app == app && rules.get(p.zone).is_some()));
         }
         self.save();
         self.reapply();

@@ -2,7 +2,8 @@
 //! latest answers in a GPUI entity the windows observe. Also starts the backend when nothing answers.
 
 use faiawooru_api::{
-    AppId, Choice, Client, ClientError, Decision, Destination, Mode, Prompt, Request, Status, Traffic,
+    AppId, Choice, Client, ClientError, Decision, Destination, Prompt, Request, Status, Traffic, Zone, ZoneMode,
+    ZoneModes, ZoneRules,
 };
 use gpui::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -281,8 +282,14 @@ impl Backend {
         cx.notify();
     }
 
-    pub fn mode(&self) -> Mode {
-        self.status.as_ref().map(|s| s.mode).unwrap_or_default()
+    pub fn modes(&self) -> ZoneModes {
+        self.status.as_ref().map(|s| s.modes).unwrap_or_default()
+    }
+
+    /// The zones in use: the tailnet only while a Tailscale adapter is present.
+    pub fn zones(&self) -> Vec<Zone> {
+        let tailnet = self.status.as_ref().is_some_and(|s| s.tailnet);
+        Zone::ALL.into_iter().filter(|z| *z != Zone::Tailnet || tailnet).collect()
     }
 
     pub fn select_interface(&mut self, interface: Option<String>, cx: &mut Context<Self>) {
@@ -314,18 +321,26 @@ impl Backend {
         .detach();
     }
 
-    pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub fn set_zone_mode(&mut self, zone: Zone, mode: ZoneMode, cx: &mut Context<Self>) {
         if let Some(status) = self.status.as_mut() {
-            status.mode = mode; // right away, the poll confirms
+            status.modes.set(zone, mode); // right away, the poll confirms
         }
-        self.act(cx, move |c| c.set_mode(mode), |b, status, _| b.status = Some(status));
+        self.act(cx, move |c| c.set_zone_mode(zone, mode), |b, status, _| b.status = Some(status));
     }
 
-    pub fn set_rule(&mut self, app: AppId, decision: Option<Decision>, cx: &mut Context<Self>) {
+    /// The app's rule for `zone` (every zone when `None`).
+    pub fn set_rule(&mut self, app: AppId, zone: Option<Zone>, decision: Option<Decision>, cx: &mut Context<Self>) {
         for entry in self.traffic.apps.iter_mut().filter(|a| a.app == app) {
-            entry.rule = decision;
+            match zone {
+                Some(zone) => entry.rules.set(zone, decision),
+                None => entry.rules = ZoneRules::all(decision),
+            }
         }
-        self.act(cx, move |c| c.set_rule(app, decision), |_, _, _| {});
+        // Deciding about an app in a zone answers its prompts there (the backend does the same).
+        if decision.is_some() {
+            self.prompts.retain(|p| !(p.app == app && zone.is_none_or(|z| z == p.zone)));
+        }
+        self.act(cx, move |c| c.set_rule(app, zone, decision), |_, _, _| {});
     }
 
     /// Opens or closes an app's destination list.

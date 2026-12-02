@@ -11,7 +11,7 @@
 //! | method | path                 | body / query                       | returns              |
 //! |--------|----------------------|------------------------------------|----------------------|
 //! | GET    | `/status`            |                                    | [`Status`]           |
-//! | PUT    | `/mode`              | [`SetMode`]                        | [`Status`]           |
+//! | PUT    | `/modes`             | [`SetZoneMode`]                    | [`Status`]           |
 //! | GET    | `/traffic`           | `?interface=<id>&points=<n>`       | [`Traffic`]          |
 //! | GET    | `/requests`          | `?after=<id>&limit=<n>`            | `Vec<`[`Request`]`>` |
 //! | GET    | `/prompts`           |                                    | `Vec<`[`Prompt`]`>`  |
@@ -34,41 +34,52 @@ pub const DEFAULT_PORT: u16 = 47390;
 /// Bumped whenever endpoints or fields are added, so a frontend can tell it is talking to an older backend.
 /// 1: the first API (also what a backend without the field reports). 2: autostart, icons, stall, lifetime usage,
 /// destinations and destination rules, local-only rules, prompt choices. 3: `Choice::Skip`; AllowHost / BlockHost
-/// only set the destination rule.
-pub const API_VERSION: u32 = 3;
+/// only set the destination rule. 4: zones: per-zone modes (`PUT /modes`) and per-app, per-zone rules.
+pub const API_VERSION: u32 = 4;
 
 /// Seconds of history the backend keeps per app and per interface.
 pub const HISTORY_SECONDS: usize = 600;
 
-/// What happens to apps without a rule.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// Where a connection goes. Each connection is in exactly one zone: the tailnet first (while it is active),
+/// then the local network, else the internet.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Nothing is blocked unless it has a deny rule. Apps are only recorded. The default, so starting
-    /// faiawooru never cuts the connection by surprise.
-    #[default]
-    AllowAll,
-    /// Everything without an allow rule is blocked, system services included, and the user is asked.
-    Enforce,
+pub enum Zone {
+    /// The local network: private and link-local addresses, multicast and broadcast.
+    Lan,
+    /// Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48), only while a Tailscale adapter is present: without one
+    /// those addresses are someone else's (100.64/10 is also carrier-grade NAT) and count as the internet.
+    Tailnet,
+    /// Everything else.
+    Internet,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    Allow,
-    Deny,
-    /// Only the local network: private and link-local addresses, multicast, and Tailscale (100.64.0.0/10,
-    /// fd7a:115c:a1e0::/48). Not used for destination rules.
-    Local,
+impl Zone {
+    pub const ALL: [Zone; 3] = [Zone::Lan, Zone::Tailnet, Zone::Internet];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Zone::Lan => "Local network",
+            Zone::Tailnet => "Tailnet",
+            Zone::Internet => "Internet",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Zone::Lan => "LAN",
+            Zone::Tailnet => "Tailnet",
+            Zone::Internet => "Internet",
+        }
+    }
 }
 
-/// The local network as `Decision::Local` means it: (address, prefix length).
-pub const LOCAL_NETWORKS: &[(&str, u8)] = &[
+/// The local network zone: (address, prefix length).
+pub const LAN_NETWORKS: &[(&str, u8)] = &[
     ("10.0.0.0", 8),
     ("172.16.0.0", 12),
     ("192.168.0.0", 16),
     ("169.254.0.0", 16),
-    ("100.64.0.0", 10),
     ("224.0.0.0", 4),
     ("255.255.255.255", 32),
     ("fc00::", 7),
@@ -76,23 +87,121 @@ pub const LOCAL_NETWORKS: &[(&str, u8)] = &[
     ("ff00::", 8),
 ];
 
-/// Whether `address` is in [`LOCAL_NETWORKS`] (or loopback).
-pub fn is_local(address: std::net::IpAddr) -> bool {
+/// The tailnet zone (checked before [`LAN_NETWORKS`], which contains its IPv6 range).
+pub const TAILNET_NETWORKS: &[(&str, u8)] = &[("100.64.0.0", 10), ("fd7a:115c:a1e0::", 48)];
+
+/// Whether `address` is in `network`/`prefix`.
+pub fn in_network(address: std::net::IpAddr, network: &str, prefix: u8) -> bool {
     use std::net::IpAddr;
-    if address.is_loopback() {
-        return true;
-    }
-    LOCAL_NETWORKS.iter().any(|(network, prefix)| match (address, network.parse::<IpAddr>()) {
+    match (address, network.parse::<IpAddr>()) {
         (IpAddr::V4(a), Ok(IpAddr::V4(n))) => {
-            let mask = if *prefix == 0 { 0 } else { u32::MAX << (32 - *prefix as u32) };
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) };
             u32::from(a) & mask == u32::from(n) & mask
         }
         (IpAddr::V6(a), Ok(IpAddr::V6(n))) => {
-            let mask = if *prefix == 0 { 0 } else { u128::MAX << (128 - *prefix as u32) };
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix as u32) };
             u128::from(a) & mask == u128::from(n) & mask
         }
         _ => false,
-    })
+    }
+}
+
+/// The zone of a connection to `address`; `tailnet` says whether the tailnet zone is active.
+pub fn zone_of(address: std::net::IpAddr, tailnet: bool) -> Zone {
+    let within = |list: &[(&str, u8)]| list.iter().any(|(n, p)| in_network(address, n, *p));
+    if tailnet && within(TAILNET_NETWORKS) {
+        Zone::Tailnet
+    } else if address.is_loopback() || within(LAN_NETWORKS) {
+        Zone::Lan
+    } else {
+        Zone::Internet
+    }
+}
+
+/// What happens in a zone to apps without a rule for it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneMode {
+    Block,
+    /// Blocked, and the user is asked.
+    Ask,
+    /// The default, so starting faiawooru never cuts the connection by surprise.
+    #[default]
+    Allow,
+}
+
+/// One [`ZoneMode`] per zone.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ZoneModes {
+    pub lan: ZoneMode,
+    pub tailnet: ZoneMode,
+    pub internet: ZoneMode,
+}
+
+impl ZoneModes {
+    pub fn all(mode: ZoneMode) -> Self {
+        Self { lan: mode, tailnet: mode, internet: mode }
+    }
+
+    pub fn get(&self, zone: Zone) -> ZoneMode {
+        match zone {
+            Zone::Lan => self.lan,
+            Zone::Tailnet => self.tailnet,
+            Zone::Internet => self.internet,
+        }
+    }
+
+    pub fn set(&mut self, zone: Zone, mode: ZoneMode) {
+        match zone {
+            Zone::Lan => self.lan = mode,
+            Zone::Tailnet => self.tailnet = mode,
+            Zone::Internet => self.internet = mode,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+/// An app's rule per zone; `None` follows the zone's mode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ZoneRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet: Option<Decision>,
+}
+
+impl ZoneRules {
+    pub fn all(decision: Option<Decision>) -> Self {
+        Self { lan: decision, tailnet: decision, internet: decision }
+    }
+
+    pub fn get(&self, zone: Zone) -> Option<Decision> {
+        match zone {
+            Zone::Lan => self.lan,
+            Zone::Tailnet => self.tailnet,
+            Zone::Internet => self.internet,
+        }
+    }
+
+    pub fn set(&mut self, zone: Zone, decision: Option<Decision>) {
+        match zone {
+            Zone::Lan => self.lan = decision,
+            Zone::Tailnet => self.tailnet = decision,
+            Zone::Internet => self.internet = decision,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lan.is_none() && self.tailnet.is_none() && self.internet.is_none()
+    }
 }
 
 /// What the firewall identifies an app by: its executable, plus the service name for processes that host
@@ -167,7 +276,12 @@ pub struct Capabilities {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Status {
     pub version: String,
-    pub mode: Mode,
+    /// What happens in each zone to apps without a rule for it.
+    #[serde(default)]
+    pub modes: ZoneModes,
+    /// Whether the tailnet zone is active (a Tailscale adapter is present).
+    #[serde(default)]
+    pub tailnet: bool,
     pub capabilities: Capabilities,
     pub interfaces: Vec<Interface>,
     pub pending_prompts: usize,
@@ -208,7 +322,8 @@ pub struct AppTraffic {
     pub app: AppId,
     /// A friendly name (file description on Windows, the binary name elsewhere).
     pub name: String,
-    pub rule: Option<Decision>,
+    #[serde(default)]
+    pub rules: ZoneRules,
     /// Bytes per second over the last full second.
     pub rx_rate: u64,
     pub tx_rate: u64,
@@ -255,6 +370,13 @@ pub struct Destination {
     pub last_ms: u64,
     /// The rule for this destination; `None` inherits the app's.
     pub rule: Option<Decision>,
+    /// The zone of its (last) address.
+    #[serde(default = "internet")]
+    pub zone: Zone,
+}
+
+fn internet() -> Zone {
+    Zone::Internet
 }
 
 /// `decision: None` removes the rule (the destination inherits the app's). `host` is a host name (which also
@@ -311,6 +433,8 @@ pub struct Request {
     pub host: Option<String>,
     pub interface: Option<String>,
     pub action: Action,
+    #[serde(default = "internet")]
+    pub zone: Zone,
 }
 
 /// An app without a rule tried to connect while enforcing: the user decides.
@@ -324,6 +448,9 @@ pub struct Prompt {
     pub remote: String,
     pub port: u16,
     pub host: Option<String>,
+    /// The zone of the destination: the one being asked about.
+    #[serde(default = "internet")]
+    pub zone: Zone,
     /// How many attempts were blocked while the prompt waited.
     pub attempts: u64,
 }
@@ -332,12 +459,13 @@ pub struct Prompt {
 pub struct Rule {
     pub app: AppId,
     pub name: String,
-    pub decision: Decision,
+    pub zones: ZoneRules,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SetMode {
-    pub mode: Mode,
+pub struct SetZoneMode {
+    pub zone: Zone,
+    pub mode: ZoneMode,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -351,8 +479,8 @@ pub struct Answer {
 pub enum Choice {
     /// The app may connect anywhere.
     AllowAll,
-    /// Only to the local network (see [`Decision::Local`]).
-    AllowLocal,
+    /// Only within this zone: allowed there, blocked in the others.
+    AllowOnly(Zone),
     /// The destination it asked for, which gets an Allow destination rule. The app itself stays undecided, so
     /// it is asked about again when it tries somewhere else.
     AllowHost,
@@ -365,10 +493,12 @@ pub enum Choice {
     Skip,
 }
 
-/// `decision: None` removes the rule.
+/// The app's rule for `zone` (every zone when `None`); `decision: None` removes it, so the zone's mode applies.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SetRule {
     pub app: AppId,
+    #[serde(default)]
+    pub zone: Option<Zone>,
     pub decision: Option<Decision>,
 }
 
@@ -491,8 +621,8 @@ mod client {
             self.get("/status")
         }
 
-        pub fn set_mode(&self, mode: Mode) -> Result<Status> {
-            self.send("PUT", "/mode", SetMode { mode })
+        pub fn set_zone_mode(&self, zone: Zone, mode: ZoneMode) -> Result<Status> {
+            self.send("PUT", "/modes", SetZoneMode { zone, mode })
         }
 
         pub fn traffic(&self, interface: Option<&str>, points: usize) -> Result<Traffic> {
@@ -530,8 +660,8 @@ mod client {
             self.get("/rules")
         }
 
-        pub fn set_rule(&self, app: AppId, decision: Option<Decision>) -> Result<Vec<Rule>> {
-            self.send("PUT", "/rules", SetRule { app, decision })
+        pub fn set_rule(&self, app: AppId, zone: Option<Zone>, decision: Option<Decision>) -> Result<Vec<Rule>> {
+            self.send("PUT", "/rules", SetRule { app, zone, decision })
         }
 
         pub fn set_autostart(&self, enabled: bool) -> Result<Status> {

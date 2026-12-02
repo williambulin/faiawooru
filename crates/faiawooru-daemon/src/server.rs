@@ -83,7 +83,7 @@ fn handle(engine: &Engine, token: &str, stop: &AtomicBool, mut request: HttpRequ
     let method = request.method().clone();
     match (method, path) {
         (Method::Get, "/status") => reply(request, 200, engine.status()),
-        (Method::Put, "/mode") => match parse::<SetMode>(&body).and_then(|m| engine.set_mode(m.mode)) {
+        (Method::Put, "/modes") => match parse::<SetZoneMode>(&body).and_then(|m| engine.set_zone_mode(m.zone, m.mode)) {
             Ok(status) => reply(request, 200, status),
             Err(e) => error(request, 400, e),
         },
@@ -116,13 +116,12 @@ fn handle(engine: &Engine, token: &str, stop: &AtomicBool, mut request: HttpRequ
         },
         (Method::Put, "/destinations") => match parse::<SetHostRule>(&body) {
             Ok(r) if r.host.trim().is_empty() => error(request, 400, "empty host"),
-            Ok(r) if r.decision == Some(Decision::Local) => error(request, 400, "destination rules allow or block"),
             Ok(r) => reply(request, 200, engine.set_host_rule(r.app, r.host.trim().to_string(), r.decision)),
             Err(e) => error(request, 400, e),
         },
         (Method::Get, "/rules") => reply(request, 200, engine.rules()),
         (Method::Put, "/rules") => match parse::<SetRule>(&body) {
-            Ok(r) => reply(request, 200, engine.set_rule(r.app, r.decision)),
+            Ok(r) => reply(request, 200, engine.set_rule(r.app, r.zone, r.decision)),
             Err(e) => error(request, 400, e),
         },
         (Method::Put, "/autostart") => match parse::<SetAutostart>(&body).and_then(|a| engine.set_autostart(a.enabled)) {

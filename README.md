@@ -8,23 +8,38 @@ the network, and new apps are asked about the first time they try to connect.
   selected interface with the blocked attempts under it, and three tabs:
   - **Apps**: every app with network activity, with its icon, a 10-minute graph, its rate and everything it ever
     moved (kept across restarts). Search (Ctrl+F), filter (active / allowed / blocked) and sort by any column.
-    Each app has a 4-way switch: block / local network only / follow the mode / allow. Clicking an app opens every
-    destination it ever reached or tried, each with block / follow the app / allow.
-  - **Requests**: recent connections across all apps (with host names when a DNS answer was seen). Search, filter
+    Each app has one chip per zone (LAN, Tailnet, Internet) showing what happens there; a click cycles follow the
+    zone → allow → block. Clicking an app opens its block / follow the zone / allow switch per zone and every
+    destination it ever reached or tried (with its zone), each with block / follow the app / allow.
+  - **Requests**: recent connections across all apps, with their zone (and host names when a DNS answer was seen). Search, filter
     (allowed / blocked / one process: click it) and sort by time, process, destination or status.
-  - **Settings**: start at login; let blocked connections time out instead of failing at once (Linux).
-- **Modes**: *Allow all* (the default: nothing is blocked unless switched off, apps are only recorded) and
-  *Ask & block* (everything without an allow rule is blocked, a prompt asks about each new app).
-- **Prompt window** when an app without a rule tries to connect while enforcing. Block or allow just that
-  destination (the app stays undecided and is asked about again elsewhere), or decide for the whole app: block,
-  LAN only (local network and Tailscale) or allow. Remembered. *Skip for now* decides nothing: the app stays
-  blocked and isn't asked about again until the backend restarts.
+  - **Settings**: the zone modes; start at login; let blocked connections time out instead of failing at once
+    (Linux).
+- **Zone modes** (also in the title bar): per zone, what happens to apps without a rule there: *Allow* (the
+  default: nothing is blocked, apps are only recorded), *Ask* (blocked, and a prompt asks about it) or *Block*.
+- **Prompt window** when an app without a rule for a zone set to *Ask* tries to connect there. It says which zone
+  the destination is in. Block or allow just that destination (the app stays undecided and is asked about again
+  elsewhere), or set the app's rule per zone: block / follow the zone / allow for each, with *Block on {zone}* /
+  *Allow on {zone}* for the asked zone. Deciding the asked zone answers the prompt; after changing only other zones,
+  *Skip for now* reads *Continue*. Skip decides nothing more: the asked zone stays blocked and the app isn't asked
+  about again until the backend restarts. The window stays on top and takes the focus for each new prompt.
 
 ### Rules
 
-An app's rule is *allow*, *block* or *local network only* (private and link-local addresses, multicast, and
-Tailscale's 100.64.0.0/10 and fd7a:115c:a1e0::/48); without one it follows the mode. Destination rules (allow / block
-a host name, which covers its subdomains, or an address) win over the app's rule. Host names are matched through
+Every destination falls in one zone:
+
+| zone | addresses |
+|---|---|
+| **Tailnet** | Tailscale's 100.64.0.0/10 and fd7a:115c:a1e0::/48, while a Tailscale adapter is up (otherwise they count as Internet) |
+| **LAN** | private, link-local, multicast and broadcast addresses, fc00::/7, fe80::/10, ff00::/8 |
+| **Internet** | everything else |
+
+Loopback is always allowed. A connection is decided by, in order: a destination rule (allow / block a host name,
+which covers its subdomains, or an address); the app's rule for the zone (*allow* or *block*); the zone's mode.
+Traffic through a Tailscale exit node goes to internet addresses, so it counts as Internet.
+
+Rules from before zones convert on load: *allow* / *block* apply to every zone, *local network only* becomes LAN and
+Tailnet allowed, Internet blocked; *Ask & block* sets every zone to *Ask*. Host names are matched through
 the DNS answers the backend sees, so an app doing its own DNS-over-HTTPS can't be matched by name, only by
 address; and on Windows a name rule covers the addresses seen for it, so several sites behind one shared CDN address
 share that rule for the app.
@@ -67,7 +82,7 @@ systemd unit `faiawooru-daemon.service` (Linux), or a LaunchDaemon (macOS).
 - **Undo scripts**: `faiawooru-undo.ps1` on the Desktop (Windows) and `scripts/undo-linux.sh`.
 - Quitting from the tray offers *Close the window only (keep the firewall)* or *Quit and remove all firewall rules*.
 
-Heads-up for *Ask & block*: DNS on Windows goes through the **DNS Client** service (`svchost · dnscache`) and on
+Heads-up for *Ask* / *Block* on the Internet (or LAN, for a local resolver): DNS on Windows goes through the **DNS Client** service (`svchost · dnscache`) and on
 Linux usually through `systemd-resolved`. Until those are allowed, apps can't even resolve names, so allow them
 first when the prompts start.
 
@@ -95,8 +110,8 @@ Start the daemon first; when the frontend finds no backend it launches the real 
 keeps its rules and usage in a temporary folder unless `--state` is given, so it never touches the real ones; a demo
 backend on another port (`--port 47391`) can run next to the real one.
 
-State: `state.json` (mode, rules, destination rules) and `usage.json` (lifetime usage and destinations per app) in
-`%ProgramData%aiawooru`, `/var/lib/faiawooru` or `/Library/Application Support/faiawooru`.
+State: `state.json` (zone modes, rules per zone, destination rules) and `usage.json` (lifetime usage and destinations per app) in
+`%ProgramData%\faiawooru`, `/var/lib/faiawooru` or `/Library/Application Support/faiawooru`.
 
 ## Notes
 

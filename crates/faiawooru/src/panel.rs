@@ -13,7 +13,7 @@ use crate::graph::{bars, graph};
 use crate::scrollbar::{Drag, scrollbar};
 use crate::search::SearchBox;
 use crate::theme::*;
-use faiawooru_api::{Action, AppId, AppTraffic, Decision, Destination, InterfaceKind, Mode, Request, is_local};
+use faiawooru_api::{Action, AppId, AppTraffic, Decision, InterfaceKind, Request, Zone, ZoneMode, ZoneModes, ZoneRules};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::cmp::Ordering;
@@ -34,7 +34,7 @@ const REQUEST_ROW: f32 = 40.;
 const COL_GRAPH: f32 = 72.;
 const COL_RATE: f32 = 66.;
 const COL_TOTAL: f32 = 64.;
-const COL_ACCESS: f32 = 102.;
+const COL_ACCESS: f32 = 92.;
 const COL_TIME: f32 = 58.;
 const COL_PROCESS: f32 = 132.;
 const COL_STATUS: f32 = 70.;
@@ -219,37 +219,42 @@ fn placement(anchor: Option<Anchor>, cx: &App) -> Bounds<Pixels> {
     Bounds::new(point(x, y), size)
 }
 
-/// Whether the app may connect (at least somewhere: "local only" counts).
-fn allowed(app: &AppTraffic, mode: Mode) -> bool {
-    match app.rule {
-        Some(decision) => decision != Decision::Deny,
-        None => mode == Mode::AllowAll,
+pub(crate) fn zone_icon(zone: Zone) -> &'static str {
+    match zone {
+        Zone::Lan => "lan",
+        Zone::Tailnet => "vpn",
+        Zone::Internet => "globe",
     }
 }
 
-/// For sorting by access: blocked, local only, following the mode, allowed.
-fn access_rank(rule: Option<Decision>) -> u8 {
-    match rule {
-        Some(Decision::Deny) => 0,
-        Some(Decision::Local) => 1,
-        None => 2,
-        Some(Decision::Allow) => 3,
+/// What a zone's mode does, in a few words.
+pub(crate) fn mode_text(mode: ZoneMode) -> &'static str {
+    match mode {
+        ZoneMode::Allow => "allowed",
+        ZoneMode::Block => "blocked",
+        ZoneMode::Ask => "blocked and asked about",
     }
 }
 
-/// Whether a connection to `destination` goes through under the app's rule (when it has none of its own).
-fn inherited(destination: &Destination, rule: Option<Decision>, mode: Mode) -> bool {
-    match rule {
-        Some(Decision::Allow) => true,
-        Some(Decision::Deny) => false,
-        Some(Decision::Local) => destination
-            .addresses
-            .first()
-            .and_then(|a| a.parse().ok())
-            .or_else(|| destination.host.parse().ok())
-            .is_some_and(is_local),
-        None => mode == Mode::AllowAll,
+pub(crate) fn mode_color(mode: ZoneMode) -> u32 {
+    match mode {
+        ZoneMode::Allow => ALLOW,
+        ZoneMode::Block => DENY,
+        ZoneMode::Ask => ACCENT,
     }
+}
+
+/// Whether the app gets through in `zone`: its rule there, else the zone's mode.
+fn zone_allowed(rules: &ZoneRules, modes: ZoneModes, zone: Zone) -> bool {
+    match rules.get(zone) {
+        Some(decision) => decision == Decision::Allow,
+        None => modes.get(zone) == ZoneMode::Allow,
+    }
+}
+
+/// In how many of `zones` the app gets through.
+fn allowed_zones(app: &AppTraffic, modes: ZoneModes, zones: &[Zone]) -> usize {
+    zones.iter().filter(|z| zone_allowed(&app.rules, modes, **z)).count()
 }
 
 fn lower(s: &str) -> String {
@@ -273,6 +278,23 @@ pub(crate) fn app_icon(icon: Option<Arc<Image>>, name: &str, size: f32) -> AnyEl
             .child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
             .into_any_element(),
     }
+}
+
+/// A zone's chip in an app row: its icon in `color`, on a tinted fill when it's the app's own rule.
+fn zone_chip(id: impl Into<ElementId>, zone: Zone, color: u32, own_rule: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .w(px(26.))
+        .h(px(22.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(own_rule, |d| d.bg(rgba((color << 8) | 0x2e)))
+        .hover(|s| s.bg(rgb(HOVER)))
+        .child(icon(zone_icon(zone), 14., color).when(!own_rule, |d| d.opacity(0.55)))
 }
 
 /// A filter chip, with an icon before its label when `icon_name` is given.
@@ -376,43 +398,42 @@ impl Panel {
         lower(self.search.read(cx).query().trim())
     }
 
+    /// Per zone: block / ask / allow for apps without a rule there.
     fn mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let backend = self.backend.read(cx);
-        let mode = backend.mode();
+        let modes = backend.modes();
+        let zones = backend.zones();
         let can_block = backend.status.as_ref().is_some_and(|s| s.capabilities.can_block);
         let connected = backend.connection == Connection::Connected;
-        let segment = |id: &'static str, icon_name: &'static str, label: &'static str, value: Mode, color: u32| {
-            let selected = mode == value && connected;
-            div()
-                .id(id)
-                .flex()
+        let mut row = div().flex().items_center().gap(px(6.)).when(!connected, |d| d.opacity(0.5));
+        for (z, zone) in zones.into_iter().enumerate() {
+            let current = modes.get(zone);
+            let mut toggles = icon_toggles()
                 .items_center()
-                .gap(px(5.))
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .text_size(px(12.))
-                .cursor_pointer()
-                .when(selected, |d| d.bg(rgb(color)).text_color(rgb(0x101010)))
-                .when(!selected, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
-                .child(icon(icon_name, 14., if selected { 0x101010 } else { MUTED }))
-                .child(label)
-        };
-        div()
-            .flex()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(7.))
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .when(!can_block || !connected, |d| d.opacity(0.5))
-            .child(segment("mode-allow", "lock-open", "Allow all", Mode::AllowAll, ALLOW).on_click(
-                cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.set_mode(Mode::AllowAll, cx))),
-            ))
-            .child(segment("mode-enforce", "shield", "Ask & block", Mode::Enforce, ACCENT).when(can_block, |d| {
-                d.on_click(cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.set_mode(Mode::Enforce, cx))))
-            }))
+                .child(div().flex_none().px(px(3.)).child(icon(zone_icon(zone), 14., MUTED)));
+            for (k, (icon_name, value, tip)) in [
+                ("block", ZoneMode::Block, "block apps without a rule there"),
+                ("ask", ZoneMode::Ask, "block apps without a rule there, and ask about them"),
+                ("check", ZoneMode::Allow, "allow apps without a rule there"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let usable = connected && (value == ZoneMode::Allow || can_block);
+                let tip = format!("{}: {tip}", zone.label());
+                toggles = toggles.child(
+                    icon_toggle(("zone-mode", z * 3 + k), icon_name, mode_color(value), current == value, tip)
+                        .when(!usable, |d| d.opacity(0.4).cursor_default())
+                        .when(usable, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend.update(cx, |b, cx| b.set_zone_mode(zone, value, cx))
+                            }))
+                        }),
+                );
+            }
+            row = row.child(toggles);
+        }
+        row
     }
 
     fn header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -693,7 +714,8 @@ impl Panel {
 
     fn visible_apps(&self, cx: &App) -> Vec<AppTraffic> {
         let backend = self.backend.read(cx);
-        let mode = backend.mode();
+        let modes = backend.modes();
+        let zones = backend.zones();
         let query = self.query(cx);
         let mut apps: Vec<AppTraffic> = backend
             .traffic
@@ -702,8 +724,8 @@ impl Panel {
             .filter(|a| match self.app_filter {
                 AppFilter::All => true,
                 AppFilter::Active => a.rx_total + a.tx_total > 0 || a.connections > 0,
-                AppFilter::Allowed => allowed(a, mode),
-                AppFilter::Blocked => !allowed(a, mode),
+                AppFilter::Allowed => allowed_zones(a, modes, &zones) > 0,
+                AppFilter::Blocked => allowed_zones(a, modes, &zones) == 0,
             })
             .filter(|a| {
                 query.is_empty()
@@ -717,10 +739,10 @@ impl Panel {
         apps.sort_by(|a, b| {
             let order = match key {
                 AppSort::Name => Ordering::Equal,
-                // Blocked (false) before allowed; among them, explicit rules first.
-                AppSort::Access => access_rank(a.rule)
-                    .cmp(&access_rank(b.rule))
-                    .then(allowed(a, mode).cmp(&allowed(b, mode))),
+                // By how many zones it gets through in; then explicit rules last.
+                AppSort::Access => allowed_zones(a, modes, &zones)
+                    .cmp(&allowed_zones(b, modes, &zones))
+                    .then(a.rules.is_empty().cmp(&b.rules.is_empty()).reverse()),
                 AppSort::Recent => (a.rx_total + a.tx_total)
                     .cmp(&(b.rx_total + b.tx_total))
                     .then((a.rx_rate + a.tx_rate).cmp(&(b.rx_rate + b.tx_rate))),
@@ -781,7 +803,7 @@ impl Panel {
 
     fn apps(&self, cx: &mut Context<Self>) -> AnyElement {
         let backend = self.backend.read(cx);
-        let mode = backend.mode();
+        let (modes, zones) = (backend.modes(), backend.zones());
         let empty_list = backend.traffic.apps.is_empty();
         let icons = backend.icons.clone();
         let apps = self.visible_apps(cx);
@@ -803,8 +825,8 @@ impl Panel {
             for (index, app) in apps.into_iter().enumerate() {
                 let icon = icons.get(&app.app.path).cloned().flatten();
                 let open = backend_expanded(&self.backend, &app.app, cx);
-                let destinations = open.then(|| self.destination_list(index, &app, mode, cx));
-                list = list.child(self.app_row(index, app, icon, mode, peak, open, cx)).children(destinations);
+                let destinations = open.then(|| self.destination_list(index, &app, modes, &zones, cx));
+                list = list.child(self.app_row(index, app, icon, modes, &zones, peak, open, cx)).children(destinations);
             }
             div()
                 .relative()
@@ -831,7 +853,8 @@ impl Panel {
         index: usize,
         app: AppTraffic,
         icon: Option<Arc<Image>>,
-        mode: Mode,
+        modes: ZoneModes,
+        zones: &[Zone],
         peak: u64,
         open: bool,
         cx: &mut Context<Self>,
@@ -851,36 +874,46 @@ impl Panel {
         }
         let lifetime = app.lifetime_rx + app.lifetime_tx;
         let toggle_id = app.app.clone();
-        let following = match mode {
-            Mode::AllowAll => "Follow the mode: allowed (Allow all)",
-            Mode::Enforce => "Follow the mode: blocked, and asked about (Ask & block)",
-        };
+        // One chip per zone: what happens there, filled when it's the app's own rule. A click cycles
+        // follow the mode → allow → block.
         let access = {
-            let rule = app.rule;
-            let mut toggles = icon_toggles();
-            for (n, (icon, color, value, tip)) in [
-                ("block", DENY, Some(Decision::Deny), "Block everywhere"),
-                ("lan", LOCAL, Some(Decision::Local), "Local network only (LAN, Tailscale)"),
-                ("inherit", MUTED, None, following),
-                ("check", ALLOW, Some(Decision::Allow), "Allow everywhere"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let mut chips = icon_toggles();
+            for (z, &zone) in zones.iter().enumerate() {
+                let rule = app.rules.get(zone);
+                let mode = modes.get(zone);
+                let (color, state) = match rule {
+                    Some(Decision::Allow) => (ALLOW, "allowed (its rule)".to_string()),
+                    Some(Decision::Deny) => (DENY, "blocked (its rule)".to_string()),
+                    None => (mode_color(mode), format!("follows the zone: {}", mode_text(mode))),
+                };
+                let next = match rule {
+                    None => Some(Decision::Allow),
+                    Some(Decision::Allow) => Some(Decision::Deny),
+                    Some(Decision::Deny) => None,
+                };
+                let next_text = match next {
+                    Some(Decision::Allow) => "allow",
+                    Some(Decision::Deny) => "block",
+                    None => "follow the zone",
+                };
                 let app_id = app.app.clone();
-                toggles = toggles.child(
-                    icon_toggle(("access", index * 4 + n), icon, color, rule == value, tip).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                chips = chips.child(
+                    zone_chip(("access", index * 3 + z), zone, color, rule.is_some())
+                        .tooltip(tooltip(format!("{}: {state}\nClick to {next_text}", zone.label())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             let app = app_id.clone();
-                            this.backend.update(cx, |b, cx| b.set_rule(app, value, cx));
-                        },
-                    )),
+                            this.backend.update(cx, |b, cx| b.set_rule(app, Some(zone), next, cx));
+                        })),
                 );
             }
-            toggles
+            chips
         };
-        let effective = if allowed(&app, mode) { if app.rule == Some(Decision::Local) { LOCAL } else { ALLOW } } else { DENY };
+        let effective = match allowed_zones(&app, modes, zones) {
+            0 => DENY,
+            n if n == zones.len() => ALLOW,
+            _ => LOCAL,
+        };
         div()
             .id(("app", index))
             .flex_none()
@@ -967,8 +1000,15 @@ impl Panel {
             .child(div().flex_none().w(px(COL_ACCESS)).flex().justify_end().child(access))
     }
 
-    /// The places an app connected or tried to, each with block / follow the app / allow.
-    fn destination_list(&self, index: usize, app: &AppTraffic, mode: Mode, cx: &mut Context<Self>) -> AnyElement {
+    /// The app's rule per zone, then the places it connected or tried to, each with block / follow the app / allow.
+    fn destination_list(
+        &self,
+        index: usize,
+        app: &AppTraffic,
+        modes: ZoneModes,
+        zones: &[Zone],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let list = self.backend.read(cx).destinations.get(&app.app).cloned();
         let failed = self.backend.read(cx).destination_errors.get(&app.app).cloned();
         let frame = div()
@@ -990,14 +1030,8 @@ impl Panel {
         };
         let (app_id, app_name) = (app.app.clone(), app.name.clone());
         let more = list.len().saturating_sub(DESTINATIONS_SHOWN);
-        let inherit_tip = match app.rule {
-            Some(Decision::Allow) => "Follow the app: allowed",
-            Some(Decision::Deny) => "Follow the app: blocked",
-            Some(Decision::Local) => "Follow the app: allowed on the local network only",
-            None if mode == Mode::AllowAll => "Follow the app, which follows the mode: allowed",
-            None => "Follow the app, which follows the mode: asked about",
-        };
-        let mut frame = frame.child(
+        let mut frame = frame.child(self.zone_rules(index, app, modes, zones, cx));
+        frame = frame.child(
             div()
                 .flex()
                 .items_center()
@@ -1036,13 +1070,18 @@ impl Panel {
         list.sort_by_key(|d| match d.rule {
             None => 0,
             Some(Decision::Deny) => 1,
-            Some(Decision::Allow | Decision::Local) => 2,
+            Some(Decision::Allow) => 2,
         });
         for (n, destination) in list.into_iter().take(DESTINATIONS_SHOWN).enumerate() {
             let through = match destination.rule {
-                Some(decision) => decision != Decision::Deny,
-                None => inherited(&destination, app.rule, mode),
+                Some(decision) => decision == Decision::Allow,
+                None => zone_allowed(&app.rules, modes, destination.zone),
             };
+            let inherit_tip = format!(
+                "Follow the app in its zone ({}): {}",
+                destination.zone.label(),
+                if through { "allowed" } else { "blocked" }
+            );
             let addresses = destination
                 .addresses
                 .iter()
@@ -1059,9 +1098,9 @@ impl Panel {
             }
             let mut toggles = icon_toggles();
             for (k, (icon, color, value, tip)) in [
-                ("block", DENY, Some(Decision::Deny), "Block this destination (and its subdomains)"),
-                ("inherit", MUTED, None, inherit_tip),
-                ("check", ALLOW, Some(Decision::Allow), "Allow this destination (and its subdomains)"),
+                ("block", DENY, Some(Decision::Deny), SharedString::from("Block this destination (and its subdomains)")),
+                ("inherit", MUTED, None, SharedString::from(inherit_tip)),
+                ("check", ALLOW, Some(Decision::Allow), SharedString::from("Allow this destination (and its subdomains)")),
             ]
             .into_iter()
             .enumerate()
@@ -1088,6 +1127,13 @@ impl Panel {
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(if through { ALLOW } else { DENY })))
                     .child(
                         div()
+                            .id(("dest-zone", (index << 16) | n))
+                            .flex_none()
+                            .tooltip(tooltip(destination.zone.label()))
+                            .child(icon(zone_icon(destination.zone), 13., FAINT)),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -1107,6 +1153,53 @@ impl Panel {
             );
         }
         frame.into_any_element()
+    }
+
+    /// An expanded app's rule per zone: block / follow the zone / allow, with what following means now.
+    fn zone_rules(&self, index: usize, app: &AppTraffic, modes: ZoneModes, zones: &[Zone], cx: &mut Context<Self>) -> impl IntoElement {
+        let mut section = div().flex_none().flex().flex_col().pt(px(4.)).pb(px(6.)).border_b_1().border_color(rgb(BORDER));
+        for (z, &zone) in zones.iter().enumerate() {
+            let rule = app.rules.get(zone);
+            let mode = modes.get(zone);
+            let (status, color) = match rule {
+                Some(Decision::Allow) => ("allowed".to_string(), ALLOW),
+                Some(Decision::Deny) => ("blocked".to_string(), DENY),
+                None => (format!("follows the zone: {}", mode_text(mode)), mode_color(mode)),
+            };
+            let mut toggles = icon_toggles();
+            for (k, (icon_name, toggle_color, value, tip)) in [
+                ("block", DENY, Some(Decision::Deny), format!("Block {} for this app", zone.label())),
+                ("inherit", MUTED, None, format!("Follow the zone ({})", mode_text(mode))),
+                ("check", ALLOW, Some(Decision::Allow), format!("Allow {} for this app", zone.label())),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let app_id = app.app.clone();
+                toggles = toggles.child(
+                    icon_toggle(("zone-rule", (index << 8) | (z << 2) | k), icon_name, toggle_color, rule == value, tip).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let app = app_id.clone();
+                            this.backend.update(cx, |b, cx| b.set_rule(app, Some(zone), value, cx));
+                        }),
+                    ),
+                );
+            }
+            section = section.child(
+                div()
+                    .flex_none()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(6.))
+                    .child(icon(zone_icon(zone), 15., color))
+                    .child(div().flex_none().w(px(96.)).text_size(px(12.)).child(zone.label()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(10.5)).text_color(rgb(FAINT)).child(status))
+                    .child(toggles),
+            );
+        }
+        section
     }
 
     // ---- requests -----------------------------------------------------------------------------------------------
@@ -1271,6 +1364,8 @@ impl Panel {
         let platform = status.as_ref().map(|s| s.capabilities.platform.clone()).unwrap_or_default();
         let backend_autostart = status.as_ref().and_then(|s| s.autostart);
         let connected = backend.connection == Connection::Connected;
+        let (modes, zones) = (backend.modes(), backend.zones());
+        let can_block = status.as_ref().is_some_and(|s| s.capabilities.can_block);
 
         let row = |icon_name: &'static str, title: &'static str, description: String, control: AnyElement| {
             div()
@@ -1323,7 +1418,7 @@ impl Panel {
                 .to_string()
         };
 
-        div()
+        let mut list = div()
             .id("settings")
             .flex_1()
             .min_h_0()
@@ -1333,6 +1428,34 @@ impl Panel {
             .gap_2()
             .px(px(12.))
             .pb(px(12.))
+            .child(div().pt(px(2.)).text_size(px(11.)).text_color(rgb(MUTED)).child("Apps without a rule for a zone"));
+        for (z, zone) in zones.into_iter().enumerate() {
+            let description = match zone {
+                Zone::Lan => "Your local network: private and link-local addresses, multicast and broadcast.",
+                Zone::Tailnet => "Your Tailscale network (100.64.0.0/10). Exit-node traffic to the internet counts as the internet.",
+                Zone::Internet => "Everything else.",
+            };
+            let current = modes.get(zone);
+            let mut segments = div().flex().gap(px(4.));
+            for (k, (icon_name, label, value)) in
+                [("block", "Block", ZoneMode::Block), ("ask", "Ask", ZoneMode::Ask), ("check", "Allow", ZoneMode::Allow)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let usable = connected && (value == ZoneMode::Allow || can_block);
+                segments = segments.child(
+                    icon_button(("zone-setting", z * 3 + k), icon_name, label, mode_color(value), current == value)
+                        .when(!usable, |d| d.opacity(0.4).cursor_default())
+                        .when(usable, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend.update(cx, |b, cx| b.set_zone_mode(zone, value, cx))
+                            }))
+                        }),
+                );
+            }
+            list = list.child(row(zone_icon(zone), zone.label(), description.to_string(), segments.into_any_element()));
+        }
+        list.child(div().pt(px(6.)).text_size(px(11.)).text_color(rgb(MUTED)).child("General"))
             .child(row(
                 "login",
                 "Start at login",
@@ -1465,7 +1588,8 @@ fn request_row(
         None => format!("{}:{}", request.remote, request.port),
     };
     let detail = format!(
-        "{} · {}{}",
+        "{} · {} · {}{}",
+        request.zone.short(),
         request.protocol,
         request.remote,
         request.pid.map(|p| format!(" · pid {p}")).unwrap_or_default()
@@ -1521,7 +1645,15 @@ fn request_row(
                 .flex()
                 .flex_col()
                 .child(div().text_size(px(12.)).truncate().text_color(rgb(TEXT)).child(target))
-                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .child(icon(zone_icon(request.zone), 11., FAINT))
+                        .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
+                ),
         )
         .child(toggles)
         .child(
