@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/faiawooru-api", "crates/faiawooru-daemon", "crates/faiawooru"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+faiawooru-api = { path = "crates/faiawooru-api", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 doesn't build against current libc on Linux (ENOATTR is gone
+# there). A copy with that one constant fixed; see patches/xattr/src/sys/mod.rs.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }
