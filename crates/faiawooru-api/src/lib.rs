@@ -31,6 +31,12 @@ use std::fmt;
 /// Where the backend listens unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47390;
 
+/// Bumped whenever endpoints or fields are added, so a frontend can tell it is talking to an older backend.
+/// 1: the first API (also what a backend without the field reports). 2: autostart, icons, stall, lifetime usage,
+/// destinations and destination rules, local-only rules, prompt choices. 3: `Choice::Skip`; AllowHost / BlockHost
+/// only set the destination rule.
+pub const API_VERSION: u32 = 3;
+
 /// Seconds of history the backend keeps per app and per interface.
 pub const HISTORY_SECONDS: usize = 600;
 
@@ -165,6 +171,9 @@ pub struct Status {
     pub capabilities: Capabilities,
     pub interfaces: Vec<Interface>,
     pub pending_prompts: usize,
+    /// [`API_VERSION`] of the backend (1 when missing: backends from before the field).
+    #[serde(default = "api_v1")]
+    pub api: u32,
     /// Whether the backend starts by itself at boot / login; `None` where that isn't supported.
     #[serde(default)]
     pub autostart: Option<bool>,
@@ -174,6 +183,10 @@ pub struct Status {
     /// Set when the firewall could not be applied; the UI shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn api_v1() -> u32 {
+    1
 }
 
 /// Bytes per bucket, oldest first. Each bucket covers `bucket_seconds`.
@@ -340,12 +353,16 @@ pub enum Choice {
     AllowAll,
     /// Only to the local network (see [`Decision::Local`]).
     AllowLocal,
-    /// Only to the destination it asked for.
+    /// The destination it asked for, which gets an Allow destination rule. The app itself stays undecided, so
+    /// it is asked about again when it tries somewhere else.
     AllowHost,
-    /// Anywhere but the destination it asked for.
+    /// A Block destination rule for the destination it asked for; the app itself stays undecided.
     BlockHost,
     /// Nowhere.
     BlockAll,
+    /// No decision: the app stays blocked (or follows the mode) and isn't asked about again until the backend
+    /// restarts.
+    Skip,
 }
 
 /// `decision: None` removes the rule.

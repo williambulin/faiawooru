@@ -24,6 +24,8 @@ pub enum Connection {
 
 pub struct Backend {
     client: Client,
+    /// The backend's port on 127.0.0.1 (DEFAULT_PORT unless FAIAWOORU_PORT says otherwise).
+    pub port: u16,
     pub connection: Connection,
     pub status: Option<Status>,
     pub traffic: Traffic,
@@ -41,6 +43,10 @@ pub struct Backend {
     /// Apps whose destination list is open; their destinations are polled with the rest.
     pub expanded: HashSet<AppId>,
     pub destinations: HashMap<AppId, Vec<Destination>>,
+    /// Why an app's destinations couldn't be loaded.
+    pub destination_errors: HashMap<AppId, String>,
+    /// Destination rules set from the request list this session, to show them there: (app, host) → decision.
+    pub host_decisions: HashMap<(AppId, String), Decision>,
     started_daemon: bool,
     _poll: Task<()>,
 }
@@ -98,6 +104,7 @@ impl Backend {
         // FAIAWOORU_PORT: talk to a backend on another port (a `--demo` one, say) and never start one.
         let port = std::env::var("FAIAWOORU_PORT").ok();
         Self {
+            port: port.as_deref().and_then(|p| p.parse().ok()).unwrap_or(faiawooru_api::DEFAULT_PORT),
             client: match &port {
                 Some(port) => Client::new(format!("http://127.0.0.1:{port}"), token),
                 None => Client::local(token),
@@ -114,6 +121,8 @@ impl Backend {
             login: crate::platform::login::enabled(),
             expanded: HashSet::new(),
             destinations: HashMap::new(),
+            destination_errors: HashMap::new(),
+            host_decisions: HashMap::new(),
             started_daemon: port.is_some(),
             _poll: poll,
         }
@@ -128,6 +137,11 @@ impl Backend {
                     if !status.interfaces.iter().any(|i| &i.id == id) {
                         self.interface = None;
                     }
+                }
+                // A different backend (restarted, rebuilt): what it couldn't give before, it may now.
+                if self.status.as_ref().is_none_or(|old| old.api != status.api) {
+                    self.icons.retain(|_, icon| icon.is_some());
+                    self.destination_errors.clear();
                 }
                 self.status = Some(status);
             }
@@ -169,6 +183,7 @@ impl Backend {
         }
         for (app, destinations) in poll.destinations {
             if self.expanded.contains(&app) {
+                self.destination_errors.remove(&app);
                 self.destinations.insert(app, destinations);
             }
         }
@@ -188,7 +203,8 @@ impl Backend {
 
     /// Fetches the icons of the listed apps that aren't known yet, a batch at a time.
     fn fetch_icons(&mut self, cx: &mut Context<Self>) {
-        if self.icons_loading {
+        // A backend from before /icon answers 404 for everything; don't remember that as "no icon".
+        if self.icons_loading || self.status.is_none() || self.outdated() {
             return;
         }
         let missing: Vec<String> = self
@@ -259,7 +275,8 @@ impl Backend {
 
     /// Tries to start the backend again after a failure.
     pub fn retry(&mut self, cx: &mut Context<Self>) {
-        self.started_daemon = false;
+        // With FAIAWOORU_PORT the backend is someone else's to start.
+        self.started_daemon = std::env::var_os("FAIAWOORU_PORT").is_some();
         self.connection = Connection::Connecting;
         cx.notify();
     }
@@ -319,16 +336,53 @@ impl Backend {
             return;
         }
         self.expanded.insert(app.clone());
+        self.destination_errors.remove(&app);
         cx.notify();
-        let key = app.clone();
-        self.act(cx, move |c| c.destinations(&app), move |b, list, _| {
-            if b.expanded.contains(&key) {
-                b.destinations.insert(key, list);
-            }
-        });
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let key = app.clone();
+            let result = cx.background_executor().spawn(async move { client.destinations(&app) }).await;
+            let _ = this.update(cx, |b, cx| {
+                if b.expanded.contains(&key) {
+                    match result {
+                        Ok(list) => {
+                            b.destinations.insert(key, list);
+                        }
+                        Err(e) => {
+                            b.destination_errors.insert(key, e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the backend is older than this frontend (it was started from an older build).
+    pub fn outdated(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.api < faiawooru_api::API_VERSION)
+    }
+
+    /// Stops the backend and starts it again (from the executable next to this one), e.g. after a rebuild.
+    pub fn restart_backend(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        self.connection = Connection::Connecting;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = cx.background_executor().spawn(async move { client.shutdown() }).await;
+            // Give it a moment to let go of the port before the next poll starts a new one.
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |b, cx| b.retry(cx));
+        })
+        .detach();
     }
 
     pub fn set_host_rule(&mut self, app: AppId, host: String, decision: Option<Decision>, cx: &mut Context<Self>) {
+        match decision {
+            Some(d) => self.host_decisions.insert((app.clone(), host.clone()), d),
+            None => self.host_decisions.remove(&(app.clone(), host.clone())),
+        };
         if let Some(list) = self.destinations.get_mut(&app) {
             for destination in list.iter_mut().filter(|d| d.host == host) {
                 destination.rule = decision;

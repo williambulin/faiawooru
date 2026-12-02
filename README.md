@@ -15,8 +15,10 @@ the network, and new apps are asked about the first time they try to connect.
   - **Settings**: start at login; let blocked connections time out instead of failing at once (Linux).
 - **Modes**: *Allow all* (the default: nothing is blocked unless switched off, apps are only recorded) and
   *Ask & block* (everything without an allow rule is blocked, a prompt asks about each new app).
-- **Prompt window** when an app without a rule tries to connect while enforcing: allow, local network only, only
-  this destination, everything but this destination, or block. Remembered.
+- **Prompt window** when an app without a rule tries to connect while enforcing. Block or allow just that
+  destination (the app stays undecided and is asked about again elsewhere), or decide for the whole app: block,
+  LAN only (local network and Tailscale) or allow. Remembered. *Skip for now* decides nothing: the app stays
+  blocked and isn't asked about again until the backend restarts.
 
 ### Rules
 

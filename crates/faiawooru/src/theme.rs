@@ -67,9 +67,9 @@ pub fn ago(time_ms: u64) -> String {
     }
 }
 
-/// An on / off switch. `on` is green, off red.
+/// An on / off switch: on is green with the knob on the right, off a grey track with a grey knob on the left.
 pub fn switch(id: impl Into<ElementId>, on: bool, dimmed: bool) -> Stateful<Div> {
-    let track = if on { ALLOW } else { DENY };
+    let (track, knob) = if on { (ALLOW, 0xffffff) } else { (0x3a3a3a, 0x9a9a9a) };
     div()
         .id(id.into())
         .flex_none()
@@ -82,7 +82,7 @@ pub fn switch(id: impl Into<ElementId>, on: bool, dimmed: bool) -> Stateful<Div>
         .bg(rgb(track))
         .when(dimmed, |d| d.opacity(0.45))
         .cursor_pointer()
-        .child(div().size(px(16.)).rounded_full().bg(rgb(0xffffff)))
+        .child(div().size(px(16.)).rounded_full().bg(rgb(knob)))
 }
 
 /// One button of a row of icon buttons (a multi-state switch): tinted with `color` when selected.
@@ -106,7 +106,7 @@ pub fn icon_toggle(
         .when(selected, |d| d.bg(rgba((color << 8) | 0x30)).border_color(rgb(color)))
         .when(!selected, |d| d.border_color(transparent_black()).hover(|s| s.bg(rgb(HOVER))))
         .tooltip(tooltip(tip))
-        .child(svg().path(format!("icons/{icon}.svg")).size(px(12.)).text_color(rgb(if selected { color } else { MUTED })))
+        .child(svg().path(format!("icons/{icon}.svg")).size(px(14.)).text_color(rgb(if selected { color } else { MUTED })))
 }
 
 /// The frame around a row of `icon_toggle`s.
@@ -114,11 +114,19 @@ pub fn icon_toggles() -> Div {
     div().flex_none().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(rgb(BG)).border_1().border_color(rgb(BORDER))
 }
 
-/// A tab in a row of tabs.
-pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+/// A Material Symbol from `assets/icons` (see `icons.rs`), painted in `color`.
+pub fn icon(name: &str, size: f32, color: u32) -> Svg {
+    svg().flex_none().path(format!("icons/{name}.svg")).size(px(size)).text_color(rgb(color))
+}
+
+/// A tab in a row of tabs, with an icon before its label.
+pub fn icon_tab(id: impl Into<ElementId>, icon_name: &str, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.))
         .px(px(10.))
         .py(px(4.))
         .rounded(px(6.))
@@ -127,14 +135,25 @@ pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: b
         .whitespace_nowrap()
         .when(selected, |d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
         .when(!selected, |d| d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(PANEL)).text_color(rgb(TEXT))))
+        .child(icon(icon_name, 14., if selected { ACCENT } else { MUTED }))
         .child(label.into())
 }
 
-/// A plain button.
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, color: u32, filled: bool) -> Stateful<Div> {
+/// A button with an icon before its label.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &str,
+    label: impl Into<SharedString>,
+    color: u32,
+    filled: bool,
+) -> Stateful<Div> {
+    let text = if filled { 0x101010 } else { color };
     div()
         .id(id.into())
         .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
         .px(px(14.))
         .py(px(7.))
         .rounded(px(7.))
@@ -142,8 +161,10 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, color: u
         .cursor_pointer()
         .border_1()
         .border_color(rgb(color))
-        .when(filled, |d| d.bg(rgb(color)).text_color(rgb(0x101010)).hover(|s| s.opacity(0.9)))
-        .when(!filled, |d| d.text_color(rgb(color)).hover(|s| s.bg(rgb(HOVER))))
+        .text_color(rgb(text))
+        .when(filled, |d| d.bg(rgb(color)).hover(|s| s.opacity(0.9)))
+        .when(!filled, |d| d.hover(|s| s.bg(rgb(HOVER))))
+        .child(icon(icon_name, 15., text))
         .child(label.into())
 }
 
@@ -167,6 +188,8 @@ impl Render for Tooltip {
             .rounded(px(5.))
             .px(px(7.))
             .py(px(4.))
+            // Wraps rather than running off narrow windows (the prompt).
+            .max_w(px(300.))
             .child(self.0.clone())
     }
 }

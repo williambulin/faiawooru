@@ -173,6 +173,8 @@ struct State {
     next_request: u64,
     prompts: Vec<Prompt>,
     next_prompt: u64,
+    /// Apps whose prompt was skipped: not asked about again until the backend restarts (they stay blocked).
+    skipped: HashSet<AppId>,
     dns: HashMap<IpAddr, String>,
     dns_order: VecDeque<IpAddr>,
     error: Option<String>,
@@ -400,7 +402,7 @@ impl Engine {
         }
 
         let undecided = !state.verdict(app, remote).1;
-        if action == Action::Blocked && state.mode == Mode::Enforce && undecided {
+        if action == Action::Blocked && state.mode == Mode::Enforce && undecided && !state.skipped.contains(app) {
             if let Some(prompt) = state.prompts.iter_mut().find(|p| p.app == *app) {
                 prompt.attempts += 1;
             } else {
@@ -608,6 +610,7 @@ impl Engine {
         let state = self.lock();
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
+            api: API_VERSION,
             mode: state.mode,
             capabilities,
             interfaces: state.interfaces.iter().map(|i| i.info.clone()).collect(),
@@ -771,32 +774,27 @@ impl Engine {
     }
 
     pub fn answer(&self, id: u64, choice: Choice) -> Result<(), String> {
-        let (app, decision) = {
+        let (prompt, host) = {
             let mut state = self.lock();
             let index = state.prompts.iter().position(|p| p.id == id).ok_or("no such prompt")?;
             let prompt = state.prompts.remove(index);
             state.names.insert(prompt.app.clone(), prompt.name.clone());
             let host = prompt.host.clone().unwrap_or_else(|| prompt.remote.clone());
             log!("answer for {} ({}): {choice:?} {host}", prompt.app, prompt.name);
-            let decision = match choice {
-                Choice::AllowAll => Decision::Allow,
-                Choice::AllowLocal => Decision::Local,
-                Choice::AllowHost => Decision::Deny,
-                Choice::BlockHost => Decision::Allow,
-                Choice::BlockAll => Decision::Deny,
-            };
-            let host_decision = match choice {
-                Choice::AllowHost => Some(Decision::Allow),
-                Choice::BlockHost => Some(Decision::Deny),
-                _ => None,
-            };
-            if let Some(host_decision) = host_decision {
-                state.host_rules.entry(prompt.app.clone()).or_default().insert(host, host_decision);
+            if choice == Choice::Skip {
+                state.skipped.insert(prompt.app.clone());
             }
-            (prompt.app, decision)
+            (prompt, host)
         };
-        // Saves and re-applies, with the destination rule.
-        self.set_rule(app, Some(decision));
+        match choice {
+            Choice::AllowAll => drop(self.set_rule(prompt.app, Some(Decision::Allow))),
+            Choice::AllowLocal => drop(self.set_rule(prompt.app, Some(Decision::Local))),
+            Choice::BlockAll => drop(self.set_rule(prompt.app, Some(Decision::Deny))),
+            // Only the destination: the app itself stays undecided, so somewhere new is asked about again.
+            Choice::AllowHost => drop(self.set_host_rule(prompt.app, host, Some(Decision::Allow))),
+            Choice::BlockHost => drop(self.set_host_rule(prompt.app, host, Some(Decision::Deny))),
+            Choice::Skip => {}
+        }
         Ok(())
     }
 
