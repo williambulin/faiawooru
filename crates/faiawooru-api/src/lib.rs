@@ -23,6 +23,7 @@
 //! | GET    | `/destinations`      | `?path=<exe>&service=<name>`       | `Vec<`[`Destination`]`>` |
 //! | GET    | `/destinations/top`  |                                    | `Vec<`[`TopDestination`]`>` |
 //! | PUT    | `/destinations`      | [`SetHostRule`]                    | `Vec<`[`Destination`]`>` |
+//! | PUT    | `/destinations/temporary` | [`AllowHostFor`]              | `Vec<`[`Destination`]`>` |
 //! | GET    | `/icon`              | `?path=<executable>`               | PNG / SVG bytes      |
 //! | POST   | `/shutdown`          |                                    | `()`                 |
 
@@ -36,8 +37,8 @@ pub const DEFAULT_PORT: u16 = 47390;
 /// 1: the first API (also what a backend without the field reports). 2: autostart, icons, stall, lifetime usage,
 /// destinations and destination rules, local-only rules, prompt choices. 3: `Choice::Skip`; AllowHost / BlockHost
 /// only set the destination rule. 4: zones: per-zone modes (`PUT /modes`) and per-app, per-zone rules.
-/// 5: `GET /destinations/top`.
-pub const API_VERSION: u32 = 5;
+/// 5: `GET /destinations/top`. 6: temporary allows (`Choice::AllowHostFor`, `PUT /destinations/temporary`).
+pub const API_VERSION: u32 = 6;
 
 /// Seconds of history the backend keeps per app and per interface.
 pub const HISTORY_SECONDS: usize = 600;
@@ -372,6 +373,9 @@ pub struct Destination {
     pub last_ms: u64,
     /// The rule for this destination; `None` inherits the app's.
     pub rule: Option<Decision>,
+    /// A temporary allow (no rule) until then, unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_until_ms: Option<u64>,
     /// The zone of its (last) address.
     #[serde(default = "internet")]
     pub zone: Zone,
@@ -392,6 +396,9 @@ pub struct TopDestination {
     pub last_ms: u64,
     /// The app's rule for this destination; `None` follows the app.
     pub rule: Option<Decision>,
+    /// A temporary allow (no rule) until then, unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_until_ms: Option<u64>,
 }
 
 fn internet() -> Zone {
@@ -405,6 +412,14 @@ pub struct SetHostRule {
     pub app: AppId,
     pub host: String,
     pub decision: Option<Decision>,
+}
+
+/// Allows `host` for `app` for `minutes`, without a rule; `minutes: 0` ends it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AllowHostFor {
+    pub app: AppId,
+    pub host: String,
+    pub minutes: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -505,6 +520,8 @@ pub enum Choice {
     AllowHost,
     /// A Block destination rule for the destination it asked for; the app itself stays undecided.
     BlockHost,
+    /// The destination, for this many minutes, without a rule: afterwards it's asked about again.
+    AllowHostFor(u32),
     /// Nowhere.
     BlockAll,
     /// No decision: the app stays blocked (or follows the mode) and isn't asked about again until the backend
@@ -677,6 +694,10 @@ mod client {
 
         pub fn set_host_rule(&self, app: AppId, host: String, decision: Option<Decision>) -> Result<Vec<Destination>> {
             self.send("PUT", "/destinations", SetHostRule { app, host, decision })
+        }
+
+        pub fn allow_host_for(&self, app: AppId, host: String, minutes: u32) -> Result<Vec<Destination>> {
+            self.send("PUT", "/destinations/temporary", AllowHostFor { app, host, minutes })
         }
 
         pub fn rules(&self) -> Result<Vec<Rule>> {

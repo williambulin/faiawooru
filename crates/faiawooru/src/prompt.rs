@@ -196,6 +196,13 @@ impl Render for PromptView {
                             ))),
                     )
                     .child(
+                        answer(id, Choice::AllowHostFor(TEMPORARY_MINUTES), "timer", format!("{TEMPORARY_MINUTES} min"), LOCAL, false, cx)
+                            .tooltip(tooltip(format!(
+                                "Allow {host} and its subdomains for this app for {TEMPORARY_MINUTES} minutes, without a \
+                                 rule. After that you'll be asked again."
+                            ))),
+                    )
+                    .child(
                         answer(id, Choice::AllowHost, "check", "Allow it", ALLOW, false, cx)
                             .tooltip(tooltip(format!(
                                 "Allow {host} and its subdomains for this app. Anywhere else stays blocked and \
@@ -409,6 +416,9 @@ impl PromptView {
 
 /// One answer button: an icon and a short label, sharing a row equally with its neighbors. The whole-app ones
 /// are filled.
+/// How long the prompt's temporary allow lasts.
+const TEMPORARY_MINUTES: u32 = 10;
+
 fn answer(
     prompt: u64,
     choice: Choice,

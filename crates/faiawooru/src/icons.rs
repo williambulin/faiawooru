@@ -18,7 +18,7 @@ const MATERIAL: &[(&str, &[u8])] = material![
     "check", "block", "lan", "inherit", "down", "up", "globe", "power", "list", "apps", "settings", "requests",
     "ethernet", "wifi", "vpn", "virtual", "network", "active", "allowed", "lock-open", "shield", "login", "timer",
     "refresh", "restart", "forward", "warning", "error", "info", "skip", "schedule", "dns", "history", "ask",
-    "copy",
+    "copy", "visibility", "visibility-off",
 ];
 
 /// Drawn here: a brick wall (the logo).

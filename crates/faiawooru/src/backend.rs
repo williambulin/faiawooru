@@ -48,6 +48,8 @@ pub struct Backend {
     pub destination_errors: HashMap<AppId, String>,
     /// Destination rules set from the request list this session, to show them there: (app, host) → decision.
     pub host_decisions: HashMap<(AppId, String), Decision>,
+    /// Apps put out of the way with the eye button: dimmed and listed last. Kept in `hidden-apps.txt`.
+    pub hidden: std::collections::HashSet<AppId>,
     /// Every destination by host, polled while a panel shows them (`watch_top`).
     pub top: Option<Vec<TopDestination>>,
     pub watch_top: bool,
@@ -137,6 +139,7 @@ impl Backend {
             destinations: HashMap::new(),
             destination_errors: HashMap::new(),
             host_decisions: HashMap::new(),
+            hidden: load_hidden(),
             top: None,
             watch_top: false,
             started_daemon: port.is_some(),
@@ -432,12 +435,40 @@ impl Backend {
         });
     }
 
+    /// A temporary allow of `host` for `app`, for `minutes`; 0 ends it.
+    pub fn allow_host_for(&mut self, app: AppId, host: String, minutes: u32, cx: &mut Context<Self>) {
+        let until = (minutes > 0).then(|| faiawooru_api::now_ms() + u64::from(minutes) * 60_000);
+        if let Some(list) = self.destinations.get_mut(&app) {
+            for destination in list.iter_mut().filter(|d| d.host == host) {
+                destination.allowed_until_ms = until;
+            }
+        }
+        for destination in self.top.iter_mut().flatten().filter(|d| d.app == app && d.host == host) {
+            destination.allowed_until_ms = until;
+        }
+        cx.notify();
+        let key = app.clone();
+        self.act(cx, move |c| c.allow_host_for(app, host, minutes), move |b, list, _| {
+            if b.expanded.contains(&key) {
+                b.destinations.insert(key, list);
+            }
+        });
+    }
+
     pub fn answer(&mut self, prompt: u64, choice: Choice, cx: &mut Context<Self>) {
         self.prompts.retain(|p| p.id != prompt);
         let entity = cx.entity();
         // After this update: opening the window renders it, and rendering reads this entity.
         cx.defer(move |cx| crate::prompt::sync(entity, cx));
         self.act(cx, move |c| c.answer(prompt, choice), |_, _, _| {});
+    }
+
+    pub fn toggle_hidden(&mut self, app: AppId, cx: &mut Context<Self>) {
+        if !self.hidden.remove(&app) {
+            self.hidden.insert(app);
+        }
+        save_hidden(&self.hidden);
+        cx.notify();
     }
 
     /// Stops the backend (and so the firewall), then quits.
@@ -482,4 +513,38 @@ pub fn load_or_create_token() -> Result<String, String> {
     #[cfg(not(unix))]
     std::fs::write(&path, &token).map_err(|e| e.to_string())?;
     Ok(token)
+}
+
+/// `hidden-apps.txt` next to the token: one app per line, `path` or `path<TAB>service`.
+fn hidden_path() -> Option<std::path::PathBuf> {
+    faiawooru_api::token_path().and_then(|p| p.parent().map(|d| d.join("hidden-apps.txt")))
+}
+
+fn load_hidden() -> std::collections::HashSet<AppId> {
+    let Some(text) = hidden_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return Default::default();
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| match line.split_once('\t') {
+            Some((path, service)) => AppId { path: path.to_string(), service: Some(service.to_string()) },
+            None => AppId { path: line.to_string(), service: None },
+        })
+        .collect()
+}
+
+fn save_hidden(hidden: &std::collections::HashSet<AppId>) {
+    let Some(path) = hidden_path() else { return };
+    let mut lines: Vec<String> = hidden
+        .iter()
+        .map(|a| match &a.service {
+            Some(service) => format!("{}\t{service}", a.path),
+            None => a.path.clone(),
+        })
+        .collect();
+    lines.sort();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, lines.join("\n"));
 }

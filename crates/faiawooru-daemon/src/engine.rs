@@ -153,6 +153,8 @@ struct State {
     usage_dirty: bool,
     /// Destination rules per app: host (name or address) → decision.
     host_rules: HashMap<AppId, HashMap<String, Decision>>,
+    /// Temporary allows per app: host → until (unix ms). Not saved: a restart ends them.
+    temp_allows: HashMap<AppId, HashMap<String, u64>>,
     /// Blocked attempts per second, oldest first, `HISTORY_SECONDS` long; and in the current second.
     blocked: VecDeque<u64>,
     blocked_now: u64,
@@ -192,6 +194,16 @@ impl State {
     fn host_rule(&self, app: &AppId, remote: IpAddr) -> Option<Decision> {
         let name = self.dns.get(&remote).map(String::as_str);
         let exe = app.service.as_ref().map(|_| AppId::exe(app.path.clone()));
+        // A temporary allow wins while it lasts: it was asked for on purpose, for now.
+        let now = now_ms();
+        let temporary = [Some(app), exe.as_ref()].into_iter().flatten().any(|a| {
+            self.temp_allows
+                .get(a)
+                .is_some_and(|t| t.iter().any(|(host, until)| *until > now && host_matches(host, remote, name)))
+        });
+        if temporary {
+            return Some(Decision::Allow);
+        }
         [Some(app), exe.as_ref()].into_iter().flatten().find_map(|a| {
             self.host_rules
                 .get(a)?
@@ -445,7 +457,12 @@ impl Engine {
             return;
         }
         let mut state = self.lock();
-        let ruled = state.host_rules.values().flat_map(|r| r.keys()).any(|h| name_matches(h, &host));
+        let ruled = state
+            .host_rules
+            .values()
+            .flat_map(|r| r.keys())
+            .chain(state.temp_allows.values().flat_map(|t| t.keys()))
+            .any(|h| name_matches(h, &host));
         for address in addresses {
             let previous = state.dns.insert(address, host.clone());
             if ruled && previous.as_deref() != Some(host.as_str()) {
@@ -530,6 +547,21 @@ impl Engine {
         self.refresh_interfaces();
         let now = now_ms();
         let mut state = self.lock();
+        // Temporary allows that ran out: the firewall drops them (on the reapply below).
+        let before = state.temp_allows.values().map(HashMap::len).sum::<usize>();
+        state.temp_allows.retain(|app, hosts| {
+            hosts.retain(|host, until| {
+                let keep = *until > now;
+                if !keep {
+                    log!("temporary allow ended: {app} {host}");
+                }
+                keep
+            });
+            !hosts.is_empty()
+        });
+        if state.temp_allows.values().map(HashMap::len).sum::<usize>() != before {
+            state.reapply_pending = true;
+        }
         let State { apps, rules, .. } = &mut *state;
         for stats in apps.values_mut() {
             let current = std::mem::take(&mut stats.current);
@@ -566,8 +598,16 @@ impl Engine {
         let policy = {
             let state = self.lock();
             let mut hosts = Vec::new();
+            // The destination rules, with temporary allows over them (the same host gets one filter, not two).
+            let mut merged: HashMap<&AppId, HashMap<&String, Decision>> = HashMap::new();
             for (app, rules) in &state.host_rules {
-                for (host, decision) in rules {
+                merged.entry(app).or_default().extend(rules.iter().map(|(h, d)| (h, *d)));
+            }
+            for (app, allows) in &state.temp_allows {
+                merged.entry(app).or_default().extend(allows.keys().map(|h| (h, Decision::Allow)));
+            }
+            for (app, rules) in merged {
+                for (host, decision) in &rules {
                     let addresses: Vec<IpAddr> = match host.parse::<IpAddr>() {
                         Ok(address) => vec![address],
                         Err(_) => state.dns.iter().filter(|(_, n)| name_matches(host, n)).map(|(a, _)| *a).collect(),
@@ -823,6 +863,7 @@ impl Engine {
             // Only the destination: the app itself stays undecided, so somewhere new is asked about again.
             Choice::AllowHost => drop(self.set_host_rule(prompt.app, host, Some(Decision::Allow))),
             Choice::BlockHost => drop(self.set_host_rule(prompt.app, host, Some(Decision::Deny))),
+            Choice::AllowHostFor(minutes) => drop(self.allow_host_for(prompt.app, host, minutes)),
             Choice::Skip => {}
         }
         Ok(())
@@ -833,6 +874,7 @@ impl Engine {
     pub fn destinations(&self, app: &AppId) -> Vec<Destination> {
         let state = self.lock();
         let rules = state.host_rules.get(app);
+        let temp = state.temp_allows.get(app);
         let mut list: Vec<Destination> = state
             .usage
             .get(app)
@@ -846,6 +888,7 @@ impl Engine {
                         blocked: d.blocked,
                         last_ms: d.last_ms,
                         rule: rules.and_then(|r| r.get(&d.host).copied()),
+                        allowed_until_ms: temp.and_then(|t| t.get(&d.host).copied()),
                         zone: d
                             .addresses
                             .last()
@@ -865,6 +908,7 @@ impl Engine {
                     blocked: 0,
                     last_ms: 0,
                     rule: Some(*decision),
+                    allowed_until_ms: temp.and_then(|t| t.get(host).copied()),
                     zone: host.parse::<IpAddr>().map_or(Zone::Internet, |a| state.zone(a)),
                 });
             }
@@ -879,6 +923,7 @@ impl Engine {
         let mut list = Vec::new();
         for usage in state.usage.values() {
             let rules = state.host_rules.get(&usage.app);
+            let temp = state.temp_allows.get(&usage.app);
             let name = state.names.get(&usage.app).cloned().unwrap_or_else(|| usage.name.clone());
             for seen in &usage.destinations {
                 list.push(TopDestination {
@@ -896,11 +941,37 @@ impl Engine {
                     blocked: seen.blocked,
                     last_ms: seen.last_ms,
                     rule: rules.and_then(|r| r.get(&seen.host).copied()),
+                    allowed_until_ms: temp.and_then(|t| t.get(&seen.host).copied()),
                 });
             }
         }
         list.sort_by(|a, b| b.attempts.cmp(&a.attempts).then(a.host.cmp(&b.host)).then(a.name.cmp(&b.name)));
         list
+    }
+
+    /// Allows `host` for `app` for `minutes` (1 minute to a day), without a rule: afterwards it's back to the rules,
+    /// and so asked about again. `minutes: 0` ends it now.
+    pub fn allow_host_for(&self, app: AppId, host: String, minutes: u32) -> Vec<Destination> {
+        {
+            let mut state = self.lock();
+            if minutes == 0 {
+                log!("temporary allow ended: {app} {host}");
+                if let Some(allows) = state.temp_allows.get_mut(&app) {
+                    allows.remove(&host);
+                    if allows.is_empty() {
+                        state.temp_allows.remove(&app);
+                    }
+                }
+            } else {
+                let minutes = minutes.min(24 * 60);
+                log!("temporary allow: {app} {host} for {minutes} min");
+                let until = now_ms() + u64::from(minutes) * 60_000;
+                state.temp_allows.entry(app.clone()).or_default().insert(host, until);
+                state.prompts.retain(|p| p.app != app);
+            }
+        }
+        self.reapply();
+        self.destinations(&app)
     }
 
     pub fn set_host_rule(&self, app: AppId, host: String, decision: Option<Decision>) -> Vec<Destination> {

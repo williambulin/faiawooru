@@ -115,6 +115,10 @@ fn handle(engine: &Engine, token: &str, stop: &AtomicBool, mut request: HttpRequ
             }
             None => error(request, 400, "path is required"),
         },
+        (Method::Put, "/destinations/temporary") => match parse::<AllowHostFor>(&body) {
+            Ok(a) => reply(request, 200, engine.allow_host_for(a.app, a.host, a.minutes)),
+            Err(e) => error(request, 400, e),
+        },
         (Method::Put, "/destinations") => match parse::<SetHostRule>(&body) {
             Ok(r) if r.host.trim().is_empty() => error(request, 400, "empty host"),
             Ok(r) => reply(request, 200, engine.set_host_rule(r.app, r.host.trim().to_string(), r.decision)),

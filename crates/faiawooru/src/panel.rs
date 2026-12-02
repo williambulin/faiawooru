@@ -19,7 +19,7 @@ use faiawooru_api::{
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,6 +38,8 @@ const COL_RATE: f32 = 66.;
 const COL_TOTAL: f32 = 64.;
 const COL_ACCESS: f32 = 92.;
 const COL_RULES: f32 = 40.;
+/// How see-through hidden apps are.
+const HIDDEN_OPACITY: f32 = 0.4;
 const COL_TIME: f32 = 58.;
 const COL_PROCESS: f32 = 132.;
 const COL_STATUS: f32 = 70.;
@@ -116,6 +118,8 @@ enum TopFilter {
     All,
     Passed,
     Blocked,
+    /// Temporary allows that are still on.
+    Temporary,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -142,6 +146,12 @@ pub struct Panel {
     requests_drag: Drag,
     top_sort: (TopSort, bool),
     top_filter: TopFilter,
+    /// Apps whose expanded destination list shows everything, not just the first `DESTINATIONS_SHOWN`.
+    dest_all: HashSet<AppId>,
+    /// Apps whose expanded destination list shows only destinations with a rule or a temporary allow.
+    dest_custom: HashSet<AppId>,
+    /// Leave the hidden apps out of the Requests and Destinations lists (else they're dimmed).
+    without_hidden: bool,
     top_zone: Option<Zone>,
     top_scroll: UniformListScrollHandle,
     top_drag: Drag,
@@ -425,6 +435,9 @@ impl Panel {
             requests_drag: Drag::default(),
             top_sort: (TopSort::Hits, true),
             top_filter: TopFilter::All,
+            dest_all: HashSet::new(),
+            dest_custom: HashSet::new(),
+            without_hidden: false,
             top_zone: None,
             top_scroll: UniformListScrollHandle::new(),
             top_drag: Drag::default(),
@@ -803,6 +816,8 @@ impl Panel {
             let order = if key == AppSort::Name { by_name } else { order };
             if descending { order.reverse() } else { order }.then(by_name)
         });
+        // Hidden apps last, whatever the sort; the sort still holds among them (a stable sort keeps it).
+        apps.sort_by_key(|a| backend.hidden.contains(&a.app));
         apps
     }
 
@@ -851,6 +866,7 @@ impl Panel {
                     .tooltip(tooltip("Destination rules: hosts the app has its own block or allow for"))
                     .on_click(sort(AppSort::Rules)),
             )
+            .child(div().flex_none().w(px(22.)))
             .child(
                 column("sort-access", "Access", sorted(AppSort::Access), true)
                     .flex_none()
@@ -967,6 +983,30 @@ impl Panel {
             }
             chips
         };
+        let hidden = self.backend.read(cx).hidden.contains(&app.app);
+        let eye = {
+            let app_id = app.app.clone();
+            let group = SharedString::from(format!("app-row-{index}"));
+            div()
+                .id(("app-eye", index))
+                .flex_none()
+                .p(px(4.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(!hidden, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                .hover(|s| s.bg(rgb(RAISED)))
+                .tooltip(tooltip(if hidden {
+                    "Hidden: dimmed and listed last. Click to show it normally."
+                } else {
+                    "Hide: dim it and list it last, whatever the sort"
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let app = app_id.clone();
+                    this.backend.update(cx, |b, cx| b.toggle_hidden(app, cx));
+                }))
+                .child(crate::theme::icon(if hidden { "visibility-off" } else { "visibility" }, 14., if hidden { MUTED } else { FAINT }))
+        };
         let effective = match allowed_zones(&app, modes, zones) {
             0 => DENY,
             n if n == zones.len() => ALLOW,
@@ -974,6 +1014,8 @@ impl Panel {
         };
         div()
             .id(("app", index))
+            .group(SharedString::from(format!("app-row-{index}")))
+            .when(hidden, |d| d.opacity(HIDDEN_OPACITY))
             .flex_none()
             .h(px(APP_ROW))
             .flex()
@@ -1065,6 +1107,7 @@ impl Panel {
                     .text_color(rgb(if app.host_rules > 0 { MUTED } else { FAINT }))
                     .child(if app.host_rules > 0 { app.host_rules.to_string() } else { "–".into() }),
             )
+            .child(eye)
             .child(div().flex_none().w(px(COL_ACCESS)).flex().justify_end().child(access))
     }
 
@@ -1097,7 +1140,13 @@ impl Panel {
             return frame.child(div().py(px(6.)).text_size(px(11.)).text_color(rgb(color)).child(text)).into_any_element();
         };
         let (app_id, app_name) = (app.app.clone(), app.name.clone());
-        let more = list.len().saturating_sub(DESTINATIONS_SHOWN);
+        let custom_only = self.dest_custom.contains(&app.app);
+        let show_all = self.dest_all.contains(&app.app);
+        let is_custom = |d: &faiawooru_api::Destination| d.rule.is_some() || minutes_left(d.allowed_until_ms).is_some();
+        let custom = list.iter().filter(|d| is_custom(d)).count();
+        let total = list.len();
+        let list: Vec<_> = list.into_iter().filter(|d| !custom_only || is_custom(d)).collect();
+        let more = if show_all { 0 } else { list.len().saturating_sub(DESTINATIONS_SHOWN) };
         let mut frame = frame.child(self.zone_rules(index, app, modes, zones, cx));
         frame = frame.child(
             div()
@@ -1107,10 +1156,27 @@ impl Panel {
                 .py(px(4.))
                 .text_size(px(10.5))
                 .text_color(rgb(FAINT))
-                .child(if list.is_empty() {
+                .child(if total == 0 {
                     "No destinations seen yet.".to_string()
                 } else {
-                    format!("{} destination{} seen", list.len(), if list.len() == 1 { "" } else { "s" })
+                    format!("{total} destination{} seen", if total == 1 { "" } else { "s" })
+                })
+                .when(total > 0, |row| {
+                    let key = app.app.clone();
+                    row.child(
+                        chip(("dest-custom", index), Some(("settings", ACCENT)), format!("With rules {custom}"), custom_only)
+                            .tooltip(tooltip(if custom_only {
+                                "Click to show every destination"
+                            } else {
+                                "Only the destinations with a rule or a temporary allow"
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.dest_custom.remove(&key) {
+                                    this.dest_custom.insert(key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
                 })
                 .child(div().flex_1())
                 .child(
@@ -1140,8 +1206,12 @@ impl Panel {
             Some(Decision::Deny) => 1,
             Some(Decision::Allow) => 2,
         });
-        for (n, destination) in list.into_iter().take(DESTINATIONS_SHOWN).enumerate() {
+        let shown = if show_all { usize::MAX } else { DESTINATIONS_SHOWN };
+        let listed = list.len();
+        for (n, destination) in list.into_iter().take(shown).enumerate() {
+            let temporary = minutes_left(destination.allowed_until_ms);
             let through = match destination.rule {
+                _ if temporary.is_some() => true,
                 Some(decision) => decision == Decision::Allow,
                 None => zone_allowed(&app.rules, modes, destination.zone),
             };
@@ -1214,7 +1284,16 @@ impl Panel {
                                     .gap(px(2.))
                                     .min_w_0()
                                     .child(div().min_w_0().text_size(px(12.)).truncate().child(destination.host.clone()))
-                                    .child(copy_button(("dest-copy", (index << 16) | n), destination.host.clone())),
+                                    .child(copy_button(("dest-copy", (index << 16) | n), destination.host.clone()))
+                                    .when_some(temporary, |row, left| {
+                                        let (app, host, panel) = (app.app.clone(), destination.host.clone(), cx.entity().downgrade());
+                                        row.child(temporary_pill(("dest-temp", (index << 16) | n), left, move |cx| {
+                                            let (app, host) = (app.clone(), host.clone());
+                                            let _ = panel.update(cx, |this, cx| {
+                                                this.backend.update(cx, |b, cx| b.allow_host_for(app, host, 0, cx))
+                                            });
+                                        }))
+                                    }),
                             )
                             .when(!addresses.is_empty(), |d| {
                                 d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).truncate().child(addresses))
@@ -1224,9 +1303,32 @@ impl Panel {
                     .child(toggles),
             );
         }
-        if more > 0 {
+        if more > 0 || (show_all && listed > DESTINATIONS_SHOWN) {
+            let key = app.app.clone();
+            let label = if show_all { "Show fewer".to_string() } else { format!("View all {listed}") };
             frame = frame.child(
-                div().py(px(4.)).text_size(px(10.5)).text_color(rgb(FAINT)).child(format!("and {more} older…")),
+                div().py(px(4.)).flex().child(
+                    div()
+                        .id(("dest-all", index))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .child(icon(if show_all { "chevron-up" } else { "chevron-down" }, 12., MUTED))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.dest_all.remove(&key) {
+                                this.dest_all.insert(key.clone());
+                            }
+                            cx.notify();
+                        })),
+                ),
             );
         }
         frame.into_any_element()
@@ -1303,6 +1405,7 @@ impl Panel {
                 RequestFilter::Blocked => r.action == Action::Blocked,
             })
             .filter(|r| self.request_app.as_ref().is_none_or(|(app, _)| &r.app == app))
+            .filter(|r| !self.without_hidden || !backend.hidden.contains(&r.app))
             .filter(|r| {
                 query.is_empty()
                     || lower(&r.name).contains(&query)
@@ -1344,6 +1447,7 @@ impl Panel {
             .child(filter("requests-all", None, "All", RequestFilter::All))
             .child(filter("requests-allowed", Some(("allowed", ALLOW)), "Allowed", RequestFilter::Allowed))
             .child(filter("requests-blocked", Some(("block", DENY)), "Blocked", RequestFilter::Blocked))
+            .child(self.hidden_chip("requests-hidden", cx))
             .when_some(self.request_app.clone(), |d, (_, name)| {
                 d.child(
                     chip("requests-app", Some(("apps", ACCENT)), format!("Process: {name}"), true)
@@ -1358,6 +1462,25 @@ impl Panel {
             .when(self.request_app.is_none(), |d| {
                 d.child(div().text_size(px(10.5)).text_color(rgb(FAINT)).pl(px(4.)).child("click a process to filter by it"))
             })
+    }
+
+    /// Leaves the hidden apps out (else they're dimmed); only there when some app is hidden.
+    fn hidden_chip(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.backend.read(cx).hidden.len();
+        if count == 0 {
+            return div().into_any_element();
+        }
+        chip(id, Some(("visibility-off", MUTED)), format!("Without hidden {count}"), self.without_hidden)
+            .tooltip(tooltip(if self.without_hidden {
+                "Click to show the hidden apps too (dimmed)"
+            } else {
+                "Leave out the apps hidden with the eye button"
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.without_hidden = !this.without_hidden;
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn requests_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1397,6 +1520,7 @@ impl Panel {
         let any = !self.backend.read(cx).requests.is_empty();
         let icons = Rc::new(self.backend.read(cx).icons.clone());
         let decisions = Rc::new(self.backend.read(cx).host_decisions.clone());
+        let hidden = Rc::new(self.backend.read(cx).hidden.clone());
         let requests = Rc::new(self.visible_requests(cx));
         let body = if requests.is_empty() {
             empty(if any { "Nothing matches." } else { "No requests seen yet." })
@@ -1409,7 +1533,9 @@ impl Panel {
                 .min_h_0()
                 .child(
                     uniform_list("requests", count, move |range, _, _| {
-                        range.map(|i| request_row(i, &requests[i], &icons, &decisions, this.clone())).collect::<Vec<_>>()
+                        range
+                            .map(|i| request_row(i, &requests[i], &icons, &decisions, hidden.contains(&requests[i].app), this.clone()))
+                            .collect::<Vec<_>>()
                     })
                     .track_scroll(self.requests_scroll.clone())
                     .size_full()
@@ -1453,8 +1579,10 @@ impl Panel {
                 TopFilter::All => true,
                 TopFilter::Passed => d.attempts > d.blocked,
                 TopFilter::Blocked => d.blocked > 0,
+                TopFilter::Temporary => minutes_left(d.allowed_until_ms).is_some(),
             })
             .filter(|d| self.top_zone.is_none_or(|z| d.zone == z))
+            .filter(|d| !self.without_hidden || !backend.hidden.contains(&d.app))
             .filter(|d| {
                 query.is_empty()
                     || lower(&d.host).contains(&query)
@@ -1501,6 +1629,23 @@ impl Panel {
                 filter("top-blocked", Some(("block", DENY)), "Blocked", TopFilter::Blocked)
                     .tooltip(tooltip("Blocked at least once")),
             )
+            .child(self.hidden_chip("top-hidden", cx))
+            .child({
+                let count = self
+                    .backend
+                    .read(cx)
+                    .top
+                    .iter()
+                    .flatten()
+                    .filter(|d| minutes_left(d.allowed_until_ms).is_some())
+                    .count();
+                chip("top-temporary", Some(("timer", LOCAL)), format!("Temporary {count}"), self.top_filter == TopFilter::Temporary)
+                    .tooltip(tooltip("Allowed for a while from a prompt, without a rule"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.top_filter = TopFilter::Temporary;
+                        cx.notify();
+                    }))
+            })
             .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(BORDER)));
         for (z, zone) in self.backend.read(cx).zones().into_iter().enumerate() {
             let selected = self.top_zone == Some(zone);
@@ -1558,6 +1703,7 @@ impl Panel {
     fn destinations_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let loaded = self.backend.read(cx).top.as_ref().map(|t| !t.is_empty());
         let icons = Rc::new(self.backend.read(cx).icons.clone());
+        let hidden = Rc::new(self.backend.read(cx).hidden.clone());
         let list = self.visible_top(cx);
         // Bars against the busiest one in the whole list, so filtering doesn't rescale them.
         let peak = self.backend.read(cx).top.iter().flatten().map(|d| d.attempts).max().unwrap_or(1).max(1);
@@ -1577,7 +1723,7 @@ impl Panel {
                 .min_h_0()
                 .child(
                     uniform_list("top-destinations", count, move |range, _, _| {
-                        range.map(|i| top_row(i, &list[i], peak, &icons, this.clone())).collect::<Vec<_>>()
+                        range.map(|i| top_row(i, &list[i], peak, &icons, hidden.contains(&list[i].app), this.clone())).collect::<Vec<_>>()
                     })
                     .track_scroll(self.top_scroll.clone())
                     .size_full()
@@ -1798,6 +1944,7 @@ fn request_row(
     request: &Request,
     icons: &HashMap<String, Option<Arc<Image>>>,
     decisions: &HashMap<(AppId, String), Decision>,
+    hidden: bool,
     panel: WeakEntity<Panel>,
 ) -> impl IntoElement + use<> {
     let host = request.host.clone().unwrap_or_else(|| request.remote.clone());
@@ -1844,6 +1991,7 @@ fn request_row(
     div()
         .id(("request", index))
         .group(group)
+        .when(hidden, |d| d.opacity(HIDDEN_OPACITY))
         .w_full()
         .h(px(REQUEST_ROW))
         .flex()
@@ -1923,6 +2071,7 @@ fn top_row(
     d: &TopDestination,
     peak: u64,
     icons: &HashMap<String, Option<Arc<Image>>>,
+    hidden: bool,
     panel: WeakEntity<Panel>,
 ) -> impl IntoElement + use<> {
     let color = match (d.blocked, d.attempts) {
@@ -1965,6 +2114,7 @@ fn top_row(
     let passed = if d.attempts == 0 { 0. } else { (d.attempts - d.blocked.min(d.attempts)) as f32 / d.attempts as f32 };
     div()
         .id(("top", index))
+        .when(hidden, |d| d.opacity(HIDDEN_OPACITY))
         .w_full()
         .h(px(REQUEST_ROW))
         .flex()
@@ -1997,7 +2147,16 @@ fn top_row(
                                 .gap(px(2.))
                                 .min_w_0()
                                 .child(div().min_w_0().text_size(px(12.)).truncate().child(d.host.clone()))
-                                .child(copy_button(("top-copy", index), d.host.clone())),
+                                .child(copy_button(("top-copy", index), d.host.clone()))
+                                .when_some(minutes_left(d.allowed_until_ms), |row, left| {
+                                    let (app, host, panel) = (d.app.clone(), d.host.clone(), panel.clone());
+                                    row.child(temporary_pill(("top-temp", index), left, move |cx| {
+                                        let (app, host) = (app.clone(), host.clone());
+                                        let _ = panel.update(cx, |this, cx| {
+                                            this.backend.update(cx, |b, cx| b.allow_host_for(app, host, 0, cx))
+                                        });
+                                    }))
+                                }),
                         )
                         .child(
                             div()
@@ -2140,4 +2299,38 @@ fn short_path(path: &str) -> String {
 
 fn backend_expanded(backend: &Entity<Backend>, app: &AppId, cx: &App) -> bool {
     backend.read(cx).expanded.contains(app)
+}
+
+/// Whole minutes left of a temporary allow (rounded up), if it's still on.
+fn minutes_left(until_ms: Option<u64>) -> Option<u64> {
+    let now = faiawooru_api::now_ms();
+    until_ms.filter(|&until| until > now).map(|until| (until - now).div_ceil(60_000))
+}
+
+/// "⏱ 9 min ✕": a temporary allow that's on, with a click to end it now.
+fn temporary_pill(id: impl Into<ElementId>, minutes_left: u64, cancel: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .ml(px(4.))
+        .pl(px(5.))
+        .pr(px(3.))
+        .py(px(1.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .text_color(rgb(LOCAL))
+        .bg(rgba((LOCAL << 8) | 0x1c))
+        .hover(|s| s.bg(rgba((DENY << 8) | 0x24)).text_color(rgb(TEXT)))
+        .tooltip(tooltip(format!("Allowed for {minutes_left} more min, without a rule. Click to end it now.")))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cancel(cx);
+        })
+        .child(icon("timer", 11., LOCAL))
+        .child(format!("{minutes_left} min"))
+        .child(icon("close", 10., MUTED))
 }
