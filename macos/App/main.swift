@@ -4,16 +4,11 @@
 //
 //     faiawooru-app [frontend arguments…]   runs the frontend, activates the filter on the way
 //     faiawooru-app --uninstall           turns the filter off and removes the extension
-import AppKit
+import Foundation
 import NetworkExtension
 import SystemExtensions
 
 let filterIdentifier = "com.williambulin.faiawooru.filter"
-/// System Settings → General → Login Items & Extensions → Network Extensions, where the filter is toggled.
-let networkExtensionSettings = URL(
-    string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
-        + "?extensionPointIdentifier=com.apple.system_extension.network_extension.extension-point"
-)!
 
 func say(_ text: String) {
     FileHandle.standardError.write(("faiawooru: " + text + "\n").data(using: .utf8)!)
@@ -37,7 +32,6 @@ final class ExtensionRequest: NSObject, OSSystemExtensionRequestDelegate {
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         say("allow the faiawooru filter in System Settings → General → Login Items & Extensions → Network Extensions")
-        askToOpenSettings()
     }
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
@@ -51,24 +45,6 @@ final class ExtensionRequest: NSObject, OSSystemExtensionRequestDelegate {
 }
 
 var pending: ExtensionRequest?
-
-/// Tells the user the filter is off and offers to open its switch in System Settings. Dismissed, the frontend's
-/// warning has the same button.
-func askToOpenSettings() {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    app.activate(ignoringOtherApps: true)
-    let alert = NSAlert()
-    alert.messageText = "Turn on the faiawooru filter"
-    alert.informativeText = "faiawooru blocks connections through a network filter that macOS keeps off until you "
-        + "allow it. In System Settings, turn on \"faiawooru filter\" under Network Extensions.\n\n"
-        + "Until then faiawooru only monitors."
-    alert.addButton(withTitle: "Open System Settings")
-    alert.addButton(withTitle: "Not Now")
-    if alert.runModal() == .alertFirstButtonReturn {
-        NSWorkspace.shared.open(networkExtensionSettings)
-    }
-}
 
 func submit(_ request: OSSystemExtensionRequest, done: @escaping (Bool) -> Void) {
     let delegate = ExtensionRequest(done: done)
