@@ -124,6 +124,20 @@ backend on another port (`--port 47391`) can run next to the real one.
 State: `state.json` (zone modes, rules per zone, destination rules) and `usage.json` (lifetime usage and destinations per app) in
 `%ProgramData%\faiawooru`, `/var/lib/faiawooru` or `/Library/Application Support/faiawooru`.
 
+### CI and releases
+
+Every push to `master` and every pull request builds the workspace on Windows, Linux and macOS
+(`.github/workflows/ci.yml`; clippy runs too, its warnings don't fail the build). A release is a tag matching the
+workspace version in `Cargo.toml`:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` then builds release binaries and publishes them on GitHub: a zip for Windows
+(x86_64), tarballs for Linux (x86_64, with `undo-linux.sh`) and macOS (arm64). The macOS tarball's binaries only
+monitor: blocking needs `Faiawooru.app`, built and signed on a Mac of the team with `scripts/macos-app.sh`.
+
 ## Notes
 
 - `patches/xattr` is `xattr 0.2.3` (pulled in by gpui) with one constant fixed so it builds against current

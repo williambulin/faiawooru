@@ -1,0 +1,106 @@
+# Pushing a tag vX.Y.Z (matching the workspace version in Cargo.toml) builds release binaries for Windows,
+# Linux and macOS and publishes them as a GitHub release:
+#
+#     git tag v0.1.0 && git push origin v0.1.0
+#
+# The macOS archive holds the bare binaries, which only monitor: blocking needs Faiawooru.app with its content
+# filter extension, signed with a provisioning profile (scripts/macos-app.sh, on a Mac of the team).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match the workspace version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64
+            os: windows-latest
+            archive: windows-x86_64.zip
+          - name: Linux x86_64
+            os: ubuntu-22.04
+            archive: linux-x86_64.tar.gz
+          - name: macOS arm64
+            os: macos-latest
+            archive: macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    env:
+      NAME: faiawooru-${{ github.ref_name }}-${{ matrix.archive }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: ./scripts/linux-build-deps.sh
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "faiawooru-${{ github.ref_name }}"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/faiawooru.exe, target/release/faiawooru-daemon.exe, README.md $dir
+          Compress-Archive -Path $dir -DestinationPath $env:NAME
+      - name: Package (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          dir="faiawooru-${{ github.ref_name }}"
+          mkdir "$dir"
+          cp target/release/faiawooru target/release/faiawooru-daemon README.md "$dir"
+          if [ "$RUNNER_OS" = Linux ]; then cp scripts/undo-linux.sh "$dir"; fi
+          tar -czf "$NAME" "$dir"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ env.NAME }}
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "faiawooru ${{ needs.version.outputs.version }}" \
+            --generate-notes \
+            --notes "macOS: the archive's binaries only monitor; blocking needs Faiawooru.app (scripts/macos-app.sh)."
