@@ -3,8 +3,14 @@
 #
 #     git tag v0.1.0 && git push origin v0.1.0
 #
-# The macOS archive holds the bare binaries, which only monitor: blocking needs Faiawooru.app with its content
-# filter extension, signed with a provisioning profile (scripts/macos-app.sh, on a Mac of the team).
+# On macOS it also builds Faiawooru.app (with the content filter extension, so it can block), signed with Developer
+# ID and notarized, once these repository secrets exist (see "Releases" in the README); without them the macOS
+# release only has the bare binaries, which only monitor:
+#   MACOS_CERTIFICATE_P12, MACOS_CERTIFICATE_PASSWORD   the "Developer ID Application" certificate, base64
+#   MACOS_APP_PROFILE, MACOS_FILTER_PROFILE              the Developer ID provisioning profiles, base64
+#   NOTARY_KEY_P8, NOTARY_KEY_ID, NOTARY_ISSUER          an App Store Connect API key, the .p8 base64
+#
+# Re-running the workflow for a tag that already has a release replaces its files.
 name: Release
 
 on:
@@ -64,6 +70,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       NAME: faiawooru-${{ github.ref_name }}-${{ matrix.archive }}
+      APP_NAME: faiawooru-${{ github.ref_name }}-macos-arm64-app.zip
+      HAS_SIGNING: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout can't fetch (it sets up a SHA-1
       # repository): check out the commit by hand.
@@ -102,10 +110,58 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then cp scripts/undo-linux.sh "$dir"; fi
           tar -czf "$NAME" "$dir"
 
+      - name: Signing keychain and profiles (macOS)
+        if: runner.os == 'macOS' && env.HAS_SIGNING == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APP_PROFILE_B64: ${{ secrets.MACOS_APP_PROFILE }}
+          FILTER_PROFILE_B64: ${{ secrets.MACOS_FILTER_PROFILE }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          base64 --decode <<<"$P12" > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$P12_PASSWORD" -f pkcs12 -k "$keychain" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+          profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$profiles"
+          for which in APP FILTER; do
+            var="${which}_PROFILE_B64"
+            file="$RUNNER_TEMP/$which.provisionprofile"
+            base64 --decode <<<"${!var}" > "$file"
+            plist=$(security cms -D -i "$file")
+            cp "$file" "$profiles/$(plutil -extract UUID raw - <<<"$plist").provisionprofile"
+            echo "${which}_PROFILE=$(plutil -extract Name raw - <<<"$plist")" >> "$GITHUB_ENV"
+          done
+      - name: Faiawooru.app, Developer ID signed and notarized (macOS)
+        if: runner.os == 'macOS' && env.HAS_SIGNING == 'true'
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          brew install xcodegen
+          SIGNING=developer-id scripts/macos-app.sh --no-install
+          export NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+          base64 --decode <<<"$NOTARY_KEY_P8" > "$NOTARY_KEY"
+          scripts/macos-notarize.sh macos/build/Build/Products/Release/Faiawooru.app "$APP_NAME"
+          rm "$NOTARY_KEY"
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && env.HAS_SIGNING == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.archive }}
-          path: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}
+            ${{ env.APP_NAME }}
           if-no-files-found: error
 
   release:
@@ -117,12 +173,21 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Create the release
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "faiawooru ${{ needs.version.outputs.version }}" \
-            --generate-notes \
-            --notes "macOS: the archive's binaries only monitor; blocking needs Faiawooru.app (scripts/macos-app.sh)."
+          if ls dist/*-app.zip > /dev/null 2>&1; then
+            notes="macOS: Faiawooru.app (the -app.zip) blocks and monitors; move it to /Applications, open it and allow its network filter in System Settings. The macos-arm64.tar.gz binaries only monitor."
+          else
+            notes="macOS: these binaries only monitor; blocking needs Faiawooru.app (scripts/macos-app.sh)."
+          fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "faiawooru ${{ needs.version.outputs.version }}" \
+              --generate-notes \
+              --notes "$notes"
+          fi

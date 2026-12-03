@@ -12,10 +12,14 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     ENABLE_HARDENED_RUNTIME: YES
+    # scripts/macos-app.sh passes the workspace version from Cargo.toml.
     MARKETING_VERSION: 0.1.0
     CURRENT_PROJECT_VERSION: 1
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     DEAD_CODE_STRIPPING: YES
+    # Development signing (the default) uses the plain Network Extension values; Developer ID needs the
+    # "-systemextension" ones. scripts/macos-app.sh sets this, and the profiles below, for SIGNING=developer-id.
+    NE_ENTITLEMENT_SUFFIX: ""
 targets:
   Faiawooru:
     type: application
@@ -43,10 +47,11 @@ targets:
       properties:
         com.apple.developer.system-extension.install: true
         com.apple.developer.networking.networkextension:
-          - content-filter-provider
+          - content-filter-provider$(NE_ENTITLEMENT_SUFFIX)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.williambulin.faiawooru
+        PROVISIONING_PROFILE_SPECIFIER: $(FAIAWOORU_APP_PROFILE)
         PRODUCT_NAME: Faiawooru
         # Not "Faiawooru": the Rust frontend "faiawooru" sits next to it, and the disk ignores case.
         EXECUTABLE_NAME: faiawooru-app
@@ -97,10 +102,11 @@ targets:
         com.apple.security.application-groups:
           - 6GNA923MZR.com.williambulin.faiawooru
         com.apple.developer.networking.networkextension:
-          - content-filter-provider
+          - content-filter-provider$(NE_ENTITLEMENT_SUFFIX)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.williambulin.faiawooru.filter
+        PROVISIONING_PROFILE_SPECIFIER: $(FAIAWOORU_FILTER_PROFILE)
         # A system extension's bundle is named after its identifier.
         PRODUCT_NAME: com.williambulin.faiawooru.filter
         PRODUCT_MODULE_NAME: FaiawooruFilter

@@ -135,8 +135,28 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 `.github/workflows/release.yml` then builds release binaries and publishes them on GitHub: a zip for Windows
-(x86_64), tarballs for Linux (x86_64, with `undo-linux.sh`) and macOS (arm64). The macOS tarball's binaries only
-monitor: blocking needs `Faiawooru.app`, built and signed on a Mac of the team with `scripts/macos-app.sh`.
+(x86_64), tarballs for Linux (x86_64, with `undo-linux.sh`) and macOS (arm64), and `Faiawooru.app` signed with
+Developer ID and notarized (`…-macos-arm64-app.zip`), which anyone can run. The bare macOS binaries only monitor.
+Re-running the workflow for a released tag replaces its files.
+
+The app is only built once the signing secrets are set up, one time:
+
+1. **Certificate**: Xcode → Settings → Accounts → your team → Manage Certificates → + → *Developer ID
+   Application*. Then Keychain Access → My Certificates → *Developer ID Application: …* → Export as `.p12`, with a
+   password.
+2. **Profiles**: in [Certificates, IDs & Profiles](https://developer.apple.com/account/resources/profiles/list),
+   two new *Developer ID* profiles, one for `com.williambulin.faiawooru` and one for
+   `com.williambulin.faiawooru.filter`, with that certificate. Download both.
+3. **Notarization key**: in [App Store Connect → Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api),
+   a team key with the *Developer* role. Download the `.p8` once, and note its key ID and the issuer ID.
+4. Store them as repository secrets (asks for the `.p12` password):
+
+   ```sh
+   scripts/macos-release-secrets.sh cert.p12 app.provisionprofile filter.provisionprofile AuthKey_XXXX.p8 <key id> <issuer id>
+   ```
+
+Locally, `SIGNING=developer-id APP_PROFILE=<name> FILTER_PROFILE=<name> scripts/macos-app.sh` builds the same
+Developer ID app, and `scripts/macos-notarize.sh` notarizes it.
 
 ## Notes
 
