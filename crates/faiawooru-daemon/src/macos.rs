@@ -147,17 +147,25 @@ fn interfaces() -> Vec<(Interface, u64, u64)> {
     by_name
         .into_iter()
         .filter(|(name, (addresses, _, _, up))| *up && !addresses.is_empty() && name != "lo0")
-        .map(|(name, (addresses, rx, tx, up))| {
-            let kind = if name.starts_with("utun") || name.starts_with("ipsec") || name.starts_with("ppp") {
+        .map(|(id, (addresses, rx, tx, up))| {
+            let kind = if id.starts_with("utun") || id.starts_with("ipsec") || id.starts_with("ppp") {
                 InterfaceKind::Vpn
-            } else if name.starts_with("en") {
+            } else if id.starts_with("en") {
                 InterfaceKind::Ethernet
             } else {
                 InterfaceKind::Other
             };
-            (Interface { id: name.clone(), name, kind, addresses, up }, rx, tx)
+            // Tailscale's interface is a plain utunN here; the engine recognizes it by name ("Tailscale", like
+            // on Windows) to turn the tailnet zone on. It's the tunnel carrying this machine's tailnet address.
+            let tailscale = kind == InterfaceKind::Vpn && addresses.iter().any(|a| is_tailnet_address(a));
+            let name = if tailscale { "Tailscale".to_string() } else { id.clone() };
+            (Interface { id, name, kind, addresses, up }, rx, tx)
         })
         .collect()
+}
+
+fn is_tailnet_address(address: &str) -> bool {
+    address.parse().is_ok_and(|a| TAILNET_NETWORKS.iter().any(|(network, prefix)| in_network(a, network, *prefix)))
 }
 
 /// The daemon's side of the filter extension's XPC protocol (see `macos/Filter/Bridge.swift`):
