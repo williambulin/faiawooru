@@ -20,5 +20,11 @@ opt-level = 3
 
 # gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 doesn't build against current libc on Linux (ENOATTR is gone
 # there). A copy with that one constant fixed; see patches/xattr/src/sys/mod.rs.
+#
+# gpui 0.2.2 deadlocks on macOS when a window becomes key while the app isn't active (opening the window from
+# the menu bar popup): its workaround for that calls resignKeyWindow while holding the window's lock, and the
+# notification it sends locks it again. A copy with the lock released first; see the "faiawooru patch" comment in
+# patches/gpui/src/platform/mac/window.rs. Examples and tests aren't copied.
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
+gpui = { path = "patches/gpui" }
