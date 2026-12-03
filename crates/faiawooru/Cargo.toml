@@ -30,6 +30,8 @@ windows = { version = "0.61", features = [
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Shaders compiled at start: building them ahead needs Xcode's separately downloaded Metal Toolchain.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"

@@ -1643,11 +1643,15 @@ dependencies = [
 name = "faiawooru-daemon"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "faiawooru-api",
  "ferrisetw",
  "getrandom 0.3.4",
  "libc",
  "nfq",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "png 0.17.16",
  "serde",
  "serde_json",

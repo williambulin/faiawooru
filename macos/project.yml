@@ -1,0 +1,106 @@
+# Faiawooru.app for macOS: the Rust frontend and daemon wrapped in an app bundle with the content filter system
+# extension. Generate the Xcode project with `xcodegen` (scripts/macos-app.sh does everything).
+name: Faiawooru
+options:
+  bundleIdPrefix: com.williambulin
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 6GNA923MZR
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    DEAD_CODE_STRIPPING: YES
+targets:
+  Faiawooru:
+    type: application
+    platform: macOS
+    sources:
+      - App
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleName: faiawooru
+        CFBundleDisplayName: faiawooru
+        CFBundlePackageType: APPL
+        CFBundleIconFile: AppIcon
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSUIElement: true
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+    attributes:
+      SystemCapabilities:
+        com.apple.NetworkExtensions: {enabled: 1}
+        com.apple.NetworkExtensions.Mac: {enabled: 1}
+        com.apple.SystemExtensions.Mac: {enabled: 1}
+    entitlements:
+      path: App/Faiawooru.entitlements
+      properties:
+        com.apple.developer.system-extension.install: true
+        com.apple.developer.networking.networkextension:
+          - content-filter-provider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.williambulin.faiawooru
+        PRODUCT_NAME: Faiawooru
+        # Not "Faiawooru": the Rust frontend "faiawooru" sits next to it, and the disk ignores case.
+        EXECUTABLE_NAME: faiawooru-app
+    dependencies:
+      - target: FaiawooruFilter
+        embed: true
+    postBuildScripts:
+      - name: Embed the Rust frontend and daemon, and the app icon
+        script: exec "$SRCROOT/embed-rust.sh"
+        inputFiles:
+          - $(SRCROOT)/../target/release/faiawooru
+          - $(SRCROOT)/../target/release/faiawooru-daemon
+          - $(SRCROOT)/build/icon/AppIcon.icns
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/faiawooru
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/faiawooru-daemon
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns
+
+  FaiawooruFilter:
+    type: system-extension
+    platform: macOS
+    sources:
+      - Filter
+    info:
+      path: Filter/Info.plist
+      properties:
+        CFBundleName: faiawooru filter
+        CFBundlePackageType: SYSX
+        CFBundleDisplayName: faiawooru filter
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSSystemExtensionUsageDescription: Lets faiawooru allow or block each app's connections.
+        NetworkExtension:
+          NEMachServiceName: 6GNA923MZR.com.williambulin.faiawooru.filter
+          NEProviderClasses:
+            com.apple.networkextension.filter-data: $(PRODUCT_MODULE_NAME).FilterDataProvider
+    attributes:
+      SystemCapabilities:
+        com.apple.NetworkExtensions: {enabled: 1}
+        com.apple.NetworkExtensions.Mac: {enabled: 1}
+        com.apple.ApplicationGroups.Mac: {enabled: 1}
+        com.apple.Sandbox: {enabled: 1}
+    entitlements:
+      path: Filter/FaiawooruFilter.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - 6GNA923MZR.com.williambulin.faiawooru
+        com.apple.developer.networking.networkextension:
+          - content-filter-provider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.williambulin.faiawooru.filter
+        # A system extension's bundle is named after its identifier.
+        PRODUCT_NAME: com.williambulin.faiawooru.filter
+        PRODUCT_MODULE_NAME: FaiawooruFilter

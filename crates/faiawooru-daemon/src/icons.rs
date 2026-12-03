@@ -1,7 +1,8 @@
 //! App icons for the API's `/icon` endpoint, so a remote frontend sees the managed machine's icons.
 //! - Windows: the executable's own icon (48 px), as PNG.
 //! - Linux: the icon of the .desktop entry that launches the executable, from the icon theme (PNG or SVG).
-//! - macOS: none yet.
+//! - macOS: the icon of the outermost .app bundle the executable is in (64 px), as PNG; none for executables
+//!   outside a bundle (command-line tools, system daemons), which get the frontend's letter instead.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -171,6 +172,47 @@ fn load(path: &str) -> Option<Icon> {
 }
 
 #[cfg(target_os = "macos")]
-fn load(_path: &str) -> Option<Icon> {
-    None
+fn load(path: &str) -> Option<Icon> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSWorkspace};
+    use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+
+    const SIZE: isize = 64;
+    let bundle = app_bundle(path)?;
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&bundle));
+        // Drawn into a bitmap of our size: the image itself holds every size from 16 to 1024 px.
+        let bitmap = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            SIZE,
+            SIZE,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )?;
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        image.drawInRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIZE as f64, SIZE as f64)));
+        context.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())?;
+        Some(Icon { bytes: png.to_vec(), content_type: "image/png" })
+    })
+}
+
+/// The outermost `.app` an executable is in: `/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/...`
+/// is Foo's.
+#[cfg(target_os = "macos")]
+fn app_bundle(path: &str) -> Option<String> {
+    let path = std::path::Path::new(path);
+    let bundle = path.ancestors().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))).last()?;
+    // The real bundle: asked through a symlink (/Applications/Safari.app), the icon gets an alias arrow.
+    let bundle = std::fs::canonicalize(bundle).ok()?;
+    bundle.is_dir().then(|| bundle.to_string_lossy().into_owned())
 }

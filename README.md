@@ -62,7 +62,7 @@ non-loopback peer. Managing another machine later means relaxing that in `crates
 |---|---|---|---|---|
 | **Windows** | WFP filters (outbound ALE connect, IPv4 + IPv6), service-aware for svchost; blocked connections fail at once | ETW Kernel-Network (TCP + UDP) | ETW DNS-Client | notification area |
 | **Linux** | nftables → NFQUEUE, decided per new flow by owning process / systemd unit; refused at once (TCP reset / ICMP) or, with *time out*, dropped | sock_diag (TCP only) | DNS answers via NFQUEUE | StatusNotifierItem (KDE native) |
-| **macOS** | not yet: needs a signed Network Extension | `nettop` | – | menu bar |
+| **macOS** | content filter system extension in Faiawooru.app, asking the daemon over XPC per new flow; blocked connections fail at once | `nettop` | host names apps connected by | menu bar |
 
 *Time out instead of refusing* isn't possible on Windows without a kernel driver: user-mode WFP filters can only
 refuse a connection (`WSAEACCES`), not drop it silently.
@@ -79,11 +79,14 @@ systemd unit `faiawooru-daemon.service` (Linux), or a LaunchDaemon (macOS).
 - **Windows**: every filter lives in a *dynamic* WFP session, so Windows deletes them the moment the daemon exits,
   crashes or is killed. Rebooting always clears everything.
 - **Linux**: the NFQUEUE rule has `bypass`: with no daemon listening, packets pass. The table is deleted on exit.
+- **macOS**: the filter extension lets everything through while no daemon is connected, and a flow the daemon
+  doesn't answer within 3 seconds goes through too. `Faiawooru.app/Contents/MacOS/faiawooru-app --uninstall`
+  removes the extension.
 - **Undo scripts**: `faiawooru-undo.ps1` on the Desktop (Windows) and `scripts/undo-linux.sh`.
 - Quitting from the tray offers *Close the window only (keep the firewall)* or *Quit and remove all firewall rules*.
 
-Heads-up for *Ask* / *Block* on the Internet (or LAN, for a local resolver): DNS on Windows goes through the **DNS Client** service (`svchost · dnscache`) and on
-Linux usually through `systemd-resolved`. Until those are allowed, apps can't even resolve names, so allow them
+Heads-up for *Ask* / *Block* on the Internet (or LAN, for a local resolver): DNS on Windows goes through the **DNS Client** service (`svchost · dnscache`), on
+Linux usually through `systemd-resolved` and on macOS through `mDNSResponder`. Until those are allowed, apps can't even resolve names, so allow them
 first when the prompts start.
 
 ## Build and run
@@ -92,6 +95,14 @@ first when the prompts start.
 cargo build            # builds faiawooru and faiawooru-daemon next to each other
 cargo run -p faiawooru # starts the tray app; it starts the daemon with a UAC / polkit prompt
 ```
+
+Blocking on macOS needs the app bundle: `scripts/macos-app.sh` builds `Faiawooru.app` (the two Rust binaries,
+the `faiawooru-app` launcher and the content filter system extension, from `macos/`) and installs it to
+`/Applications`. It needs Xcode signed in to the team in `macos/project.yml` and `xcodegen`; the first build
+registers the App IDs `com.williambulin.faiawooru` and `com.williambulin.faiawooru.filter` and development
+profiles for the Mac. Open the app once and allow the filter (System Settings → General → Login Items &
+Extensions → Network Extensions, then the "filter network content" prompt). The daemon only talks to the extension
+when it is signed by the same team as `com.williambulin.faiawooru-daemon`, so `cargo run` builds only monitor.
 
 Linux needs `nftables` and a polkit agent (`pkexec`), plus GPUI's usual build deps (on Arch / CachyOS:
 `sudo pacman -S --needed nftables libxkbcommon wayland vulkan-icd-loader fontconfig freetype2 pkgconf`).
