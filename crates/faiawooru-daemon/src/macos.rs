@@ -52,8 +52,8 @@ impl Backend for MacBackend {
             per_app_traffic: true,
             can_stall: false,
             note: (!connected).then(|| {
-                "The faiawooru filter isn't running: open Faiawooru.app from /Applications and allow its network \
-                 filter in System Settings. Until then faiawooru only monitors."
+                "The faiawooru filter is off, so faiawooru only monitors. Turn on \"faiawooru filter\" in System \
+                 Settings → Login Items & Extensions → Network Extensions (Faiawooru.app has to be in /Applications)."
                     .into()
             }),
         }

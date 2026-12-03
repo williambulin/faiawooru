@@ -565,6 +565,7 @@ impl Panel {
     fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let backend = self.backend.read(cx);
         // The button: None, Some(false) "Retry", Some(true) "Restart backend".
+        let mut filter_settings = false;
         let (text, color, action) = match &backend.connection {
             Connection::Connected => {
                 let status = backend.status.as_ref()?;
@@ -582,6 +583,8 @@ impl Panel {
                 } else if let Some(error) = &status.error {
                     (format!("Firewall error: {error}"), DENY, None)
                 } else if let Some(note) = status.capabilities.note.clone().filter(|_| !status.capabilities.can_block) {
+                    // On macOS blocking waits for the user to turn the filter on in System Settings.
+                    filter_settings = cfg!(target_os = "macos") && status.capabilities.platform == "macos";
                     (note, TX, None)
                 } else {
                     return None;
@@ -626,6 +629,16 @@ impl Panel {
                     d.child(
                         icon_button("retry", "refresh", "Retry", color, false)
                             .on_click(cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.retry(cx)))),
+                    )
+                })
+                .when(filter_settings, |d| {
+                    d.child(
+                        icon_button("filter-settings", "settings", "Open System Settings", color, false)
+                            .tooltip(tooltip("Login Items & Extensions → Network Extensions: turn on faiawooru filter"))
+                            .on_click(|_, _, _| {
+                                #[cfg(target_os = "macos")]
+                                crate::platform::open_filter_settings();
+                            }),
                     )
                 })
                 .when(action == Some(true), |d| {

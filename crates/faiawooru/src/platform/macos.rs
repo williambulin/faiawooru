@@ -50,6 +50,14 @@ pub fn launch_daemon() -> Result<(), String> {
         .map_err(|e| format!("could not start the backend: {e}"))
 }
 
+/// Opens System Settings → General → Login Items & Extensions → Network Extensions, where the user turns the
+/// faiawooru filter on.
+pub fn open_filter_settings() {
+    let url = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension\
+               ?extensionPointIdentifier=com.apple.system_extension.network_extension.extension-point";
+    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+}
+
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and `MenuTarget` does not implement `Drop`.
     #[unsafe(super(NSObject))]
