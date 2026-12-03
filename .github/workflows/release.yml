@@ -4,7 +4,7 @@
 #     git tag v0.1.0 && git push origin v0.1.0
 #
 # On macOS it also builds Faiawooru.app (with the content filter extension, so it can block), signed with Developer
-# ID and notarized, once these repository secrets exist (see "Releases" in the README); without them the macOS
+# ID and notarized, in a disk image (.dmg), once these repository secrets exist (see "Releases" in the README); without them the macOS
 # release only has the bare binaries, which only monitor:
 #   MACOS_CERTIFICATE_P12, MACOS_CERTIFICATE_PASSWORD   the "Developer ID Application" certificate, base64
 #   NOTARY_KEY_P8, NOTARY_KEY_ID, NOTARY_ISSUER          an App Store Connect API key, the .p8 base64
@@ -70,7 +70,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       NAME: faiawooru-${{ github.ref_name }}-${{ matrix.archive }}
-      APP_NAME: faiawooru-${{ github.ref_name }}-macos-arm64-app.zip
+      APP_NAME: faiawooru-${{ github.ref_name }}-macos-arm64.dmg
       HAS_SIGNING: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
     steps:
       # This repository uses SHA-256 object IDs, which actions/checkout can't fetch (it sets up a SHA-1
@@ -165,8 +165,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if ls dist/*-app.zip > /dev/null 2>&1; then
-            notes="macOS: Faiawooru.app (the -app.zip) blocks and monitors; move it to /Applications, open it and allow its network filter in System Settings. The macos-arm64.tar.gz binaries only monitor."
+          if ls dist/*.dmg > /dev/null 2>&1; then
+            notes="macOS: open the .dmg and drag Faiawooru.app to Applications, then open it and allow its network filter in System Settings: it blocks and monitors. The macos-arm64.tar.gz binaries only monitor."
           else
             notes="macOS: these binaries only monitor; blocking needs Faiawooru.app (scripts/macos-app.sh)."
           fi

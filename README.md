@@ -136,7 +136,7 @@ git tag v0.1.0 && git push origin v0.1.0
 
 `.github/workflows/release.yml` then builds release binaries and publishes them on GitHub: a zip for Windows
 (x86_64), tarballs for Linux (x86_64, with `undo-linux.sh`) and macOS (arm64), and `Faiawooru.app` signed with
-Developer ID and notarized (`…-macos-arm64-app.zip`), which anyone can run. The bare macOS binaries only monitor.
+Developer ID and notarized, in a disk image (`…-macos-arm64.dmg`, to drag to Applications), which anyone can run. The bare macOS binaries only monitor.
 Re-running the workflow for a released tag replaces its files.
 
 The app is only built once the signing secrets are set up, one time. They aren't specific to faiawooru: the same
@@ -161,7 +161,7 @@ the certificate, so a new certificate needs new ones: in
 new certificate; download them over the two files.
 
 Locally, `SIGNING=developer-id scripts/macos-app.sh --no-install` builds the same
-Developer ID app, and `scripts/macos-notarize.sh` notarizes it.
+Developer ID app, and `scripts/macos-notarize.sh` notarizes it and makes the disk image.
 
 ## Notes
 
