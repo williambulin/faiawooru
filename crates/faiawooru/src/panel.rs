@@ -134,6 +134,8 @@ pub struct Panel {
     kind: Kind,
     view: View,
     search: Entity<SearchBox>,
+    /// The Apps menu's own search, pinned at its top.
+    app_search: Entity<SearchBox>,
     app_sort: (AppSort, bool),
     app_filter: AppFilter,
     request_sort: (RequestSort, bool),
@@ -142,6 +144,8 @@ pub struct Panel {
     request_app: Option<(AppId, String)>,
     apps_scroll: ScrollHandle,
     apps_drag: Drag,
+    app_menu_scroll: ScrollHandle,
+    app_menu_drag: Drag,
     requests_scroll: UniformListScrollHandle,
     requests_drag: Drag,
     top_sort: (TopSort, bool),
@@ -150,9 +154,17 @@ pub struct Panel {
     dest_all: HashSet<AppId>,
     /// Apps whose expanded destination list shows only destinations with a rule or a temporary allow.
     dest_custom: HashSet<AppId>,
-    /// Leave the hidden apps out of the Requests and Destinations lists (else they're dimmed).
-    without_hidden: bool,
-    top_zone: Option<Zone>,
+    /// Requests and Destinations: the apps unticked in the Apps menu, and whether hidden apps show (dimmed).
+    excluded_apps: HashSet<AppId>,
+    show_hidden: bool,
+    /// The Apps menu is open.
+    app_menu: bool,
+    /// When a click outside closed it: the click on its own button that follows mustn't reopen it.
+    app_menu_closed: Option<Instant>,
+    /// The zones switched off in the Requests list (all on by default).
+    request_zones_off: HashSet<Zone>,
+    /// The zones switched off in the Destinations list (all on by default).
+    top_zones_off: HashSet<Zone>,
     top_scroll: UniformListScrollHandle,
     top_drag: Drag,
     _subscriptions: Vec<Subscription>,
@@ -398,8 +410,18 @@ fn header_row() -> Div {
 impl Panel {
     fn new(backend: Entity<Backend>, kind: Kind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| SearchBox::new("Search", cx));
+        let app_search = cx.new(|cx| SearchBox::new("Search apps", cx));
         let mut subscriptions = vec![
             cx.observe(&backend, |_, _, cx| cx.notify()),
+            cx.observe(&app_search, |this, _, cx| {
+                this.app_menu_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify()
+            }),
+            // Escape in the empty field closes the menu.
+            cx.subscribe(&app_search, |this, _, _: &crate::search::Dismissed, cx| {
+                this.app_menu = false;
+                cx.notify();
+            }),
             cx.observe(&search, |this, _, cx| {
                 // A new query starts at the top.
                 this.apps_scroll.set_offset(point(px(0.), px(0.)));
@@ -424,6 +446,7 @@ impl Panel {
             kind,
             view: View::Apps,
             search,
+            app_search,
             app_sort: (AppSort::Recent, true),
             app_filter: AppFilter::All,
             request_sort: (RequestSort::Time, true),
@@ -431,14 +454,20 @@ impl Panel {
             request_app: None,
             apps_scroll: ScrollHandle::new(),
             apps_drag: Drag::default(),
+            app_menu_scroll: ScrollHandle::new(),
+            app_menu_drag: Drag::default(),
             requests_scroll: UniformListScrollHandle::new(),
             requests_drag: Drag::default(),
             top_sort: (TopSort::Hits, true),
             top_filter: TopFilter::All,
             dest_all: HashSet::new(),
             dest_custom: HashSet::new(),
-            without_hidden: false,
-            top_zone: None,
+            excluded_apps: HashSet::new(),
+            show_hidden: true,
+            app_menu: false,
+            app_menu_closed: None,
+            request_zones_off: HashSet::new(),
+            top_zones_off: HashSet::new(),
             top_scroll: UniformListScrollHandle::new(),
             top_drag: Drag::default(),
             _subscriptions: subscriptions,
@@ -1405,7 +1434,8 @@ impl Panel {
                 RequestFilter::Blocked => r.action == Action::Blocked,
             })
             .filter(|r| self.request_app.as_ref().is_none_or(|(app, _)| &r.app == app))
-            .filter(|r| !self.without_hidden || !backend.hidden.contains(&r.app))
+            .filter(|r| self.app_shown(&r.app, &backend.hidden))
+            .filter(|r| !self.request_zones_off.contains(&r.zone))
             .filter(|r| {
                 query.is_empty()
                     || lower(&r.name).contains(&query)
@@ -1441,13 +1471,24 @@ impl Panel {
         div()
             .flex_none()
             .flex()
+            .items_center()
             .gap_1()
             .px(px(12.))
             .pb(px(6.))
             .child(filter("requests-all", None, "All", RequestFilter::All))
             .child(filter("requests-allowed", Some(("allowed", ALLOW)), "Allowed", RequestFilter::Allowed))
             .child(filter("requests-blocked", Some(("block", DENY)), "Blocked", RequestFilter::Blocked))
-            .child(self.hidden_chip("requests-hidden", cx))
+            .child(self.apps_menu(View::Requests, cx))
+            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(BORDER)))
+            .children(self.backend.read(cx).zones().into_iter().enumerate().map(|(z, zone)| {
+                let on = !self.request_zones_off.contains(&zone);
+                zone_toggle(("requests-zone", z), zone, on).on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.request_zones_off.remove(&zone) {
+                        this.request_zones_off.insert(zone);
+                    }
+                    cx.notify();
+                }))
+            }))
             .when_some(self.request_app.clone(), |d, (_, name)| {
                 d.child(
                     chip("requests-app", Some(("apps", ACCENT)), format!("Process: {name}"), true)
@@ -1464,22 +1505,147 @@ impl Panel {
             })
     }
 
-    /// Leaves the hidden apps out (else they're dimmed); only there when some app is hidden.
-    fn hidden_chip(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.backend.read(cx).hidden.len();
-        if count == 0 {
-            return div().into_any_element();
+    /// Whether the Apps menu lets `app` into the Requests / Destinations lists.
+    fn app_shown(&self, app: &AppId, hidden: &HashSet<AppId>) -> bool {
+        (self.show_hidden || !hidden.contains(app)) && !self.excluded_apps.contains(app)
+    }
+
+    /// "Apps ▾": All apps, Show hidden, then a tick per app seen in `view`'s list.
+    fn apps_menu(&self, view: View, cx: &mut Context<Self>) -> AnyElement {
+        let backend = self.backend.read(cx);
+        let hidden = backend.hidden.clone();
+        let mut apps: Vec<(AppId, String)> = match view {
+            View::Requests => backend.requests.iter().map(|r| (r.app.clone(), r.name.clone())).collect(),
+            _ => backend.top.iter().flatten().map(|d| (d.app.clone(), d.name.clone())).collect(),
+        };
+        apps.sort_by(|a, b| lower(&a.1).cmp(&lower(&b.1)).then(a.0.cmp(&b.0)));
+        apps.dedup_by(|a, b| a.0 == b.0);
+        let icons = backend.icons.clone();
+        let shown = apps.iter().filter(|(a, _)| self.app_shown(a, &hidden)).count();
+        let filtered = shown < apps.len();
+        let label = if filtered { format!("Apps {shown}/{}", apps.len()) } else { "Apps".to_string() };
+        let button = chip(if view == View::Requests { "apps-menu-requests" } else { "apps-menu-top" }, Some(("apps", ACCENT)), label, filtered || self.app_menu)
+            .child(icon(if self.app_menu { "chevron-up" } else { "chevron-down" }, 11., MUTED))
+            .on_click(cx.listener(|this, _, window, cx| {
+                // The mouse down outside the menu just closed it: this click is that same one.
+                if this.app_menu_closed.is_some_and(|at| at.elapsed() < Duration::from_millis(300)) {
+                    this.app_menu_closed = None;
+                    return;
+                }
+                this.app_menu = !this.app_menu;
+                if this.app_menu {
+                    this.app_search.update(cx, |s, cx| s.clear(cx));
+                    let focus = this.app_search.read(cx).focus.clone();
+                    window.focus(&focus);
+                }
+                cx.notify();
+            }));
+        if !self.app_menu {
+            return button.into_any_element();
         }
-        chip(id, Some(("visibility-off", MUTED)), format!("Without hidden {count}"), self.without_hidden)
-            .tooltip(tooltip(if self.without_hidden {
-                "Click to show the hidden apps too (dimmed)"
-            } else {
-                "Leave out the apps hidden with the eye button"
-            }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.without_hidden = !this.without_hidden;
+        let query = lower(self.app_search.read(cx).query().trim());
+        let apps: Vec<(AppId, String)> = apps
+            .into_iter()
+            .filter(|(a, name)| {
+                query.is_empty()
+                    || lower(name).contains(&query)
+                    || lower(&a.path).contains(&query)
+                    || a.service.as_deref().is_some_and(|s| lower(s).contains(&query))
+            })
+            .collect();
+        // With a search, "All apps" ticks / unticks the matching ones.
+        let all = apps.iter().all(|(a, _)| !self.excluded_apps.contains(a));
+        let all_ids: Vec<AppId> = apps.iter().map(|(a, _)| a.clone()).collect();
+        let all_label = if query.is_empty() { "All apps".to_string() } else { format!("All matching ({})", apps.len()) };
+        let frame = div()
+            .id("apps-menu")
+            .occlude()
+            .mt(px(4.))
+            .w(px(260.))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .text_size(px(12.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.app_menu = false;
+                this.app_menu_closed = Some(Instant::now());
                 cx.notify();
             }))
+            // Pinned: outside the scrolling part.
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(self.app_search.clone()),
+            );
+        let mut menu = div()
+            .id("apps-menu-list")
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .track_scroll(&self.app_menu_scroll)
+            .flex()
+            .flex_col()
+            .p(px(4.))
+            .pr(px(12.))
+            .child(menu_item("apps-menu-all", all, Some(icon("apps", 14., ACCENT).into_any_element()), all_label, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if all {
+                        this.excluded_apps.extend(all_ids.iter().cloned());
+                    } else {
+                        for app in &all_ids {
+                            this.excluded_apps.remove(app);
+                        }
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(
+                menu_item(
+                    "apps-menu-hidden",
+                    self.show_hidden,
+                    Some(icon(if self.show_hidden { "visibility" } else { "visibility-off" }, 14., MUTED).into_any_element()), format!("Show hidden ({})", hidden.len()), false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_hidden = !this.show_hidden;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgb(BORDER)));
+        for (n, (app, name)) in apps.into_iter().enumerate() {
+            let is_hidden = hidden.contains(&app);
+            let image = icons.get(&app.path).cloned().flatten();
+            let ticked = !self.excluded_apps.contains(&app);
+            let label = match &app.service {
+                Some(service) => format!("{name} · {service}"),
+                None => name.clone(),
+            };
+            menu = menu.child(
+                menu_item(("apps-menu-app", n), ticked, Some(app_icon(image, &name, 14.).into_any_element()), label, is_hidden)
+                    .tooltip(tooltip(app.path.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.excluded_apps.remove(&app) {
+                            this.excluded_apps.insert(app.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(button)
+            .child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(frame.child(
+                div()
+                    .relative()
+                    .child(menu)
+                    .child(scrollbar(self.app_menu_scroll.clone(), self.app_menu_drag.clone())),
+            ))).with_priority(1))
             .into_any_element()
     }
 
@@ -1502,6 +1668,7 @@ impl Panel {
                     .w(px(COL_PROCESS))
                     .on_click(sort(RequestSort::Process)),
             )
+            .child(div().flex_none().w(px(15.)))
             .child(
                 column("sort-destination", "Destination", sorted(RequestSort::Destination), false)
                     .flex_1()
@@ -1577,12 +1744,12 @@ impl Panel {
             .flatten()
             .filter(|d| match self.top_filter {
                 TopFilter::All => true,
-                TopFilter::Passed => d.attempts > d.blocked,
+                TopFilter::Passed => d.blocked == 0,
                 TopFilter::Blocked => d.blocked > 0,
                 TopFilter::Temporary => minutes_left(d.allowed_until_ms).is_some(),
             })
-            .filter(|d| self.top_zone.is_none_or(|z| d.zone == z))
-            .filter(|d| !self.without_hidden || !backend.hidden.contains(&d.app))
+            .filter(|d| !self.top_zones_off.contains(&d.zone))
+            .filter(|d| self.app_shown(&d.app, &backend.hidden))
             .filter(|d| {
                 query.is_empty()
                     || lower(&d.host).contains(&query)
@@ -1623,13 +1790,12 @@ impl Panel {
             .child(filter("top-all", None, "All", TopFilter::All))
             .child(
                 filter("top-passed", Some(("allowed", ALLOW)), "Passed", TopFilter::Passed)
-                    .tooltip(tooltip("Got through at least once")),
+                    .tooltip(tooltip("Never blocked")),
             )
             .child(
                 filter("top-blocked", Some(("block", DENY)), "Blocked", TopFilter::Blocked)
                     .tooltip(tooltip("Blocked at least once")),
             )
-            .child(self.hidden_chip("top-hidden", cx))
             .child({
                 let count = self
                     .backend
@@ -1646,21 +1812,16 @@ impl Panel {
                         cx.notify();
                     }))
             })
+            .child(self.apps_menu(View::Destinations, cx))
             .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(BORDER)));
         for (z, zone) in self.backend.read(cx).zones().into_iter().enumerate() {
-            let selected = self.top_zone == Some(zone);
-            row = row.child(
-                chip(("top-zone", z), Some((zone_icon(zone), LOCAL)), zone.short(), selected)
-                    .tooltip(tooltip(if selected {
-                        "Click to show every zone".to_string()
-                    } else {
-                        format!("Only {}", zone.label().to_lowercase())
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.top_zone = if selected { None } else { Some(zone) };
-                        cx.notify();
-                    })),
-            );
+            let on = !self.top_zones_off.contains(&zone);
+            row = row.child(zone_toggle(("top-zone", z), zone, on).on_click(cx.listener(move |this, _, _, cx| {
+                if !this.top_zones_off.remove(&zone) {
+                    this.top_zones_off.insert(zone);
+                }
+                cx.notify();
+            })));
         }
         row
     }
@@ -2033,20 +2194,19 @@ fn request_row(
         )
         .child(
             div()
+                .id(("request-zone", index))
+                .flex_none()
+                .tooltip(tooltip(request.zone.label()))
+                .child(icon(zone_icon(request.zone), 15., LOCAL)),
+        )
+        .child(
+            div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
                 .child(div().text_size(px(12.)).truncate().text_color(rgb(TEXT)).child(target))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .min_w_0()
-                        .child(icon(zone_icon(request.zone), 11., FAINT))
-                        .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
-                ),
+                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
         )
         .child(toggles)
         .child(
@@ -2333,4 +2493,54 @@ fn temporary_pill(id: impl Into<ElementId>, minutes_left: u64, cancel: impl Fn(&
         .child(icon("timer", 11., LOCAL))
         .child(format!("{minutes_left} min"))
         .child(icon("close", 10., MUTED))
+}
+
+/// A zone pill that switches the zone in or out of a list (on by default).
+fn zone_toggle(id: impl Into<ElementId>, zone: Zone, on: bool) -> Stateful<Div> {
+    chip(id, Some((zone_icon(zone), LOCAL)), zone.short(), on).tooltip(tooltip(if on {
+        format!("Click to leave out {}", zone.label().to_lowercase())
+    } else {
+        format!("Click to show {} too", zone.label().to_lowercase())
+    }))
+}
+
+/// A row of the Apps menu: a tick box, an optional icon, the label (dimmed for hidden apps).
+fn menu_item(
+    id: impl Into<ElementId>,
+    ticked: bool,
+    image: Option<AnyElement>,
+    label: String,
+    dimmed: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px(px(6.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(RAISED)))
+        .child(
+            div()
+                .flex_none()
+                .size(px(14.))
+                .rounded(px(3.))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(ticked, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 11., 0x101010)))
+                .when(!ticked, |d| d.border_color(rgb(MUTED))),
+        )
+        .children(image)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(if dimmed { FAINT } else { TEXT }))
+                .child(label),
+        )
 }
