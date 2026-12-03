@@ -9,10 +9,10 @@
 # Accounts); the first build registers the App IDs and development profiles for this Mac. The app then only runs
 # on Macs registered to the team.
 #
-# SIGNING=developer-id signs for distribution instead (the release workflow): the "Developer ID Application"
-# certificate in a keychain, and the two Developer ID provisioning profiles, as paths to the files:
-#     APP_PROFILE      for com.williambulin.faiawooru
-#     FILTER_PROFILE   for com.williambulin.faiawooru.filter
+# SIGNING=developer-id signs for distribution instead (the release workflow): it needs the "Developer ID
+# Application" certificate in a keychain, and uses the Developer ID provisioning profiles in macos/profiles (for
+# com.williambulin.faiawooru and com.williambulin.faiawooru.filter; APP_PROFILE and FILTER_PROFILE can point to
+# others).
 # Xcode builds it unsigned and this script signs it: Xcode refuses a Developer ID profile for a system extension
 # ("requires a provisioning profile with the Network Extensions feature"). The result still has to be notarized
 # (scripts/macos-notarize.sh).
@@ -36,8 +36,8 @@ app="$root/macos/build/Build/Products/Release/Faiawooru.app"
 build=(xcodebuild -project "$root/macos/Faiawooru.xcodeproj" -scheme Faiawooru -configuration Release
     -derivedDataPath "$root/macos/build" MARKETING_VERSION="$version" -quiet build)
 if [ "${SIGNING:-development}" = developer-id ]; then
-    app_profile=${APP_PROFILE:?APP_PROFILE: path to the app Developer ID profile}
-    filter_profile=${FILTER_PROFILE:?FILTER_PROFILE: path to the filter Developer ID profile}
+    app_profile=${APP_PROFILE:-$root/macos/profiles/app.provisionprofile}
+    filter_profile=${FILTER_PROFILE:-$root/macos/profiles/filter.provisionprofile}
     identity="Developer ID Application"
     rm -rf "$app"
     "${build[@]}" CODE_SIGNING_ALLOWED=NO

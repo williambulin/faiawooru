@@ -139,24 +139,28 @@ git tag v0.1.0 && git push origin v0.1.0
 Developer ID and notarized (`…-macos-arm64-app.zip`), which anyone can run. The bare macOS binaries only monitor.
 Re-running the workflow for a released tag replaces its files.
 
-The app is only built once the signing secrets are set up, one time:
+The app is only built once the signing secrets are set up, one time. They aren't specific to faiawooru: the same
+certificate and key sign and notarize any of the team's apps.
 
 1. **Certificate**: Xcode → Settings → Accounts → your team → Manage Certificates → + → *Developer ID
    Application* (only the Account Holder can; if Xcode refuses, make it in
    [Certificates](https://developer.apple.com/account/resources/certificates/add) from a signing request). Then
    Keychain Access → My Certificates → *Developer ID Application: …* → Export as `.p12`, with a password.
-2. **Profiles**: in [Certificates, IDs & Profiles](https://developer.apple.com/account/resources/profiles/list),
-   two new *Developer ID* profiles, one for `com.williambulin.faiawooru` and one for
-   `com.williambulin.faiawooru.filter`, with that certificate. Download both.
-3. **Notarization key**: in [App Store Connect → Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api),
+2. **Notarization key**: in [App Store Connect → Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api),
    a team key with the *Developer* role. Download the `.p8` once, and note its key ID and the issuer ID.
-4. Store them as repository secrets (asks for the `.p12` password):
+3. Store them as repository secrets (asks for the `.p12` password):
 
    ```sh
-   scripts/macos-release-secrets.sh cert.p12 app.provisionprofile filter.provisionprofile AuthKey_XXXX.p8 <key id> <issuer id>
+   scripts/macos-release-secrets.sh cert.p12 AuthKey_XXXX.p8 <key id> <issuer id>
    ```
 
-Locally, `SIGNING=developer-id APP_PROFILE=app.provisionprofile FILTER_PROFILE=filter.provisionprofile scripts/macos-app.sh --no-install` builds the same
+The app's Developer ID provisioning profiles are in `macos/profiles`, one for `com.williambulin.faiawooru` and one
+for `com.williambulin.faiawooru.filter`: they hold nothing secret (every release contains them). They are tied to
+the certificate, so a new certificate needs new ones: in
+[Profiles](https://developer.apple.com/account/resources/profiles/add) → *Developer ID*, one per bundle ID, with the
+new certificate; download them over the two files.
+
+Locally, `SIGNING=developer-id scripts/macos-app.sh --no-install` builds the same
 Developer ID app, and `scripts/macos-notarize.sh` notarizes it.
 
 ## Notes

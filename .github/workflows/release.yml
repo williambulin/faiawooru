@@ -7,8 +7,8 @@
 # ID and notarized, once these repository secrets exist (see "Releases" in the README); without them the macOS
 # release only has the bare binaries, which only monitor:
 #   MACOS_CERTIFICATE_P12, MACOS_CERTIFICATE_PASSWORD   the "Developer ID Application" certificate, base64
-#   MACOS_APP_PROFILE, MACOS_FILTER_PROFILE              the Developer ID provisioning profiles, base64
 #   NOTARY_KEY_P8, NOTARY_KEY_ID, NOTARY_ISSUER          an App Store Connect API key, the .p8 base64
+# The Developer ID provisioning profiles are in macos/profiles: they hold nothing secret, and ship inside the app.
 #
 # Re-running the workflow for a tag that already has a release replaces its files.
 name: Release
@@ -110,13 +110,11 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then cp scripts/undo-linux.sh "$dir"; fi
           tar -czf "$NAME" "$dir"
 
-      - name: Signing keychain and profiles (macOS)
+      - name: Signing keychain (macOS)
         if: runner.os == 'macOS' && env.HAS_SIGNING == 'true'
         env:
           P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          APP_PROFILE_B64: ${{ secrets.MACOS_APP_PROFILE }}
-          FILTER_PROFILE_B64: ${{ secrets.MACOS_FILTER_PROFILE }}
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"
           password=$(openssl rand -hex 24)
@@ -128,13 +126,6 @@ jobs:
           rm "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-
-          for which in APP FILTER; do
-            var="${which}_PROFILE_B64"
-            file="$RUNNER_TEMP/$which.provisionprofile"
-            base64 --decode <<<"${!var}" > "$file"
-            echo "${which}_PROFILE=$file" >> "$GITHUB_ENV"
-          done
       - name: Faiawooru.app, Developer ID signed and notarized (macOS)
         if: runner.os == 'macOS' && env.HAS_SIGNING == 'true'
         env:
