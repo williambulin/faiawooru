@@ -17,9 +17,6 @@ settings:
     CURRENT_PROJECT_VERSION: 1
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     DEAD_CODE_STRIPPING: YES
-    # Development signing (the default) uses the plain Network Extension values; Developer ID needs the
-    # "-systemextension" ones. scripts/macos-app.sh sets this, and the profiles below, for SIGNING=developer-id.
-    NE_ENTITLEMENT_SUFFIX: ""
 targets:
   Faiawooru:
     type: application
@@ -42,16 +39,16 @@ targets:
         com.apple.NetworkExtensions: {enabled: 1}
         com.apple.NetworkExtensions.Mac: {enabled: 1}
         com.apple.SystemExtensions.Mac: {enabled: 1}
+    # Development values: scripts/macos-app.sh signs Developer ID builds with content-filter-provider-systemextension.
     entitlements:
       path: App/Faiawooru.entitlements
       properties:
         com.apple.developer.system-extension.install: true
         com.apple.developer.networking.networkextension:
-          - content-filter-provider$(NE_ENTITLEMENT_SUFFIX)
+          - content-filter-provider
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.williambulin.faiawooru
-        PROVISIONING_PROFILE_SPECIFIER: $(FAIAWOORU_APP_PROFILE)
         PRODUCT_NAME: Faiawooru
         # Not "Faiawooru": the Rust frontend "faiawooru" sits next to it, and the disk ignores case.
         EXECUTABLE_NAME: faiawooru-app
@@ -102,11 +99,10 @@ targets:
         com.apple.security.application-groups:
           - 6GNA923MZR.com.williambulin.faiawooru
         com.apple.developer.networking.networkextension:
-          - content-filter-provider$(NE_ENTITLEMENT_SUFFIX)
+          - content-filter-provider
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.williambulin.faiawooru.filter
-        PROVISIONING_PROFILE_SPECIFIER: $(FAIAWOORU_FILTER_PROFILE)
         # A system extension's bundle is named after its identifier.
         PRODUCT_NAME: com.williambulin.faiawooru.filter
         PRODUCT_MODULE_NAME: FaiawooruFilter

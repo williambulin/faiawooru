@@ -142,8 +142,9 @@ Re-running the workflow for a released tag replaces its files.
 The app is only built once the signing secrets are set up, one time:
 
 1. **Certificate**: Xcode → Settings → Accounts → your team → Manage Certificates → + → *Developer ID
-   Application*. Then Keychain Access → My Certificates → *Developer ID Application: …* → Export as `.p12`, with a
-   password.
+   Application* (only the Account Holder can; if Xcode refuses, make it in
+   [Certificates](https://developer.apple.com/account/resources/certificates/add) from a signing request). Then
+   Keychain Access → My Certificates → *Developer ID Application: …* → Export as `.p12`, with a password.
 2. **Profiles**: in [Certificates, IDs & Profiles](https://developer.apple.com/account/resources/profiles/list),
    two new *Developer ID* profiles, one for `com.williambulin.faiawooru` and one for
    `com.williambulin.faiawooru.filter`, with that certificate. Download both.
@@ -155,7 +156,7 @@ The app is only built once the signing secrets are set up, one time:
    scripts/macos-release-secrets.sh cert.p12 app.provisionprofile filter.provisionprofile AuthKey_XXXX.p8 <key id> <issuer id>
    ```
 
-Locally, `SIGNING=developer-id APP_PROFILE=<name> FILTER_PROFILE=<name> scripts/macos-app.sh` builds the same
+Locally, `SIGNING=developer-id APP_PROFILE=app.provisionprofile FILTER_PROFILE=filter.provisionprofile scripts/macos-app.sh --no-install` builds the same
 Developer ID app, and `scripts/macos-notarize.sh` notarizes it.
 
 ## Notes

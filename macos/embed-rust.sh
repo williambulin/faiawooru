@@ -6,18 +6,15 @@
 set -eu
 release="$SRCROOT/../target/release"
 destination="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH"
-# Notarization (Developer ID) wants a secure timestamp; development builds skip the round trip to Apple.
-case "${EXPANDED_CODE_SIGN_IDENTITY_NAME:-}" in
-    "Developer ID"*) timestamp=--timestamp ;;
-    *) timestamp=--timestamp=none ;;
-esac
 for binary in faiawooru faiawooru-daemon; do
     if [ ! -f "$release/$binary" ]; then
         echo "error: $release/$binary is missing: run cargo build --release first" >&2
         exit 1
     fi
     cp -f "$release/$binary" "$destination/$binary"
-    codesign --force --options runtime "$timestamp" \
+    # Developer ID builds are unsigned here: scripts/macos-app.sh signs everything afterwards.
+    [ "${CODE_SIGNING_ALLOWED:-YES}" = NO ] && continue
+    codesign --force --options runtime --timestamp=none \
         --sign "${EXPANDED_CODE_SIGN_IDENTITY:-$CODE_SIGN_IDENTITY}" \
         --identifier "com.williambulin.$binary" "$destination/$binary"
 done

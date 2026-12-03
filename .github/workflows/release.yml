@@ -129,15 +129,11 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
 
-          profiles="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-          mkdir -p "$profiles"
           for which in APP FILTER; do
             var="${which}_PROFILE_B64"
             file="$RUNNER_TEMP/$which.provisionprofile"
             base64 --decode <<<"${!var}" > "$file"
-            plist=$(security cms -D -i "$file")
-            cp "$file" "$profiles/$(plutil -extract UUID raw - <<<"$plist").provisionprofile"
-            echo "${which}_PROFILE=$(plutil -extract Name raw - <<<"$plist")" >> "$GITHUB_ENV"
+            echo "${which}_PROFILE=$file" >> "$GITHUB_ENV"
           done
       - name: Faiawooru.app, Developer ID signed and notarized (macOS)
         if: runner.os == 'macOS' && env.HAS_SIGNING == 'true'
