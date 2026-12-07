@@ -93,9 +93,15 @@ pub fn start(engine: Arc<Engine>) {
             ("203.0.113.7", "telemetry.sketchy.example"),
             ("198.51.100.23", "cdn.sketchy.example"),
             ("192.168.1.20", "nas.lan"),
+            ("185.199.108.153", "updates.sketchy.example"),
+            ("100.88.1.5", "printer.tail1234.ts.net"),
+            ("192.168.1.30", "192.168.1.30"),
+            ("93.184.215.14", "ads.tracker.example"),
         ];
         for (ip, host) in newcomer_targets {
-            engine.dns(host, [ip.parse::<IpAddr>().unwrap()]);
+            if ip != host {
+                engine.dns(host, [ip.parse::<IpAddr>().unwrap()]);
+            }
         }
         let connect = |app: &AppId, pid: u32, ip: &str, port: u16| {
             let remote: IpAddr = ip.parse().unwrap();

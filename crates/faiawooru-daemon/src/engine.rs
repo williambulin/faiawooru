@@ -40,6 +40,8 @@ pub struct Policy {
 }
 
 const MAX_REQUESTS: usize = 5000;
+/// Destinations listed per prompt.
+const MAX_PROMPT_DESTINATIONS: usize = 100;
 /// Destinations remembered per app.
 const MAX_DESTINATIONS: usize = 300;
 
@@ -171,8 +173,9 @@ struct State {
     next_request: u64,
     prompts: Vec<Prompt>,
     next_prompt: u64,
-    /// Apps whose prompt was skipped: not asked about again until the backend restarts (they stay blocked).
-    skipped: HashSet<AppId>,
+    /// Apps and zones whose prompt was skipped: not asked about again until the backend restarts (they stay
+    /// blocked).
+    skipped: HashSet<(AppId, Zone)>,
     dns: HashMap<IpAddr, String>,
     dns_order: VecDeque<IpAddr>,
     error: Option<String>,
@@ -188,6 +191,28 @@ impl State {
 
     fn zone(&self, remote: IpAddr) -> Zone {
         zone_of(remote, self.tailnet)
+    }
+
+    /// A prompt destination's own rule and temporary allow (set on exactly its host).
+    fn prompt_destination_state(&self, app: &AppId, host: &str) -> (Option<Decision>, Option<u64>) {
+        let now = now_ms();
+        (
+            self.host_rules.get(app).and_then(|r| r.get(host).copied()),
+            self.temp_allows.get(app).and_then(|t| t.get(host).copied()).filter(|until| *until > now),
+        )
+    }
+
+    /// Fills in the destinations' rules, and drops `app`'s prompts whose destinations are all decided.
+    fn settle_prompts(&mut self, app: &AppId) {
+        let now = now_ms();
+        let mut prompts = std::mem::take(&mut self.prompts);
+        for prompt in prompts.iter_mut().filter(|p| p.app == *app) {
+            for d in &mut prompt.destinations {
+                (d.rule, d.allowed_until_ms) = self.prompt_destination_state(app, &d.host);
+            }
+        }
+        prompts.retain(|p| p.app != *app || p.destinations.iter().any(|d| !d.decided(now)));
+        self.prompts = prompts;
     }
 
     /// The most specific destination rule of the app (or its executable) covering `remote`.
@@ -426,10 +451,36 @@ impl Engine {
         }
 
         let ask = state.verdict(app, remote).1;
-        if action == Action::Blocked && ask && !state.skipped.contains(app) {
-            let zone = state.zone(remote);
-            if let Some(prompt) = state.prompts.iter_mut().find(|p| p.app == *app) {
+        let zone = state.zone(remote);
+        if action == Action::Blocked && ask && !state.skipped.contains(&(app.clone(), zone)) {
+            let key = host.clone().unwrap_or_else(|| remote.to_string());
+            let (rule, allowed_until_ms) = state.prompt_destination_state(app, &key);
+            let destination = PromptDestination {
+                host: key,
+                remote: remote.to_string(),
+                port,
+                protocol,
+                attempts: 1,
+                last_ms: now,
+                rule,
+                allowed_until_ms,
+            };
+            if let Some(prompt) = state.prompts.iter_mut().find(|p| p.app == *app && p.zone == zone) {
                 prompt.attempts += 1;
+                let full = prompt.destinations.len() >= MAX_PROMPT_DESTINATIONS;
+                match prompt.destinations.iter_mut().find(|d| d.host == destination.host) {
+                    Some(d) => {
+                        d.attempts += 1;
+                        d.last_ms = now;
+                        d.remote = destination.remote;
+                        d.port = port;
+                    }
+                    None if !full => {
+                        log!("asking about {app} ({name}) → also {remote}:{port}");
+                        prompt.destinations.push(destination);
+                    }
+                    None => {}
+                }
             } else {
                 let id = state.next_prompt;
                 state.next_prompt += 1;
@@ -445,6 +496,7 @@ impl Engine {
                     host,
                     zone,
                     attempts: 1,
+                    destinations: vec![destination],
                 });
             }
         }
@@ -836,7 +888,14 @@ impl Engine {
     }
 
     pub fn prompts(&self) -> Vec<Prompt> {
-        self.lock().prompts.clone()
+        let state = self.lock();
+        let mut prompts = state.prompts.clone();
+        for prompt in &mut prompts {
+            for d in &mut prompt.destinations {
+                (d.rule, d.allowed_until_ms) = state.prompt_destination_state(&prompt.app, &d.host);
+            }
+        }
+        prompts
     }
 
     pub fn answer(&self, id: u64, choice: Choice) -> Result<(), String> {
@@ -848,7 +907,7 @@ impl Engine {
             let host = prompt.host.clone().unwrap_or_else(|| prompt.remote.clone());
             log!("answer for {} ({}): {choice:?} {host}", prompt.app, prompt.name);
             if choice == Choice::Skip {
-                state.skipped.insert(prompt.app.clone());
+                state.skipped.insert((prompt.app.clone(), prompt.zone));
             }
             (prompt, host)
         };
@@ -967,8 +1026,9 @@ impl Engine {
                 log!("temporary allow: {app} {host} for {minutes} min");
                 let until = now_ms() + u64::from(minutes) * 60_000;
                 state.temp_allows.entry(app.clone()).or_default().insert(host, until);
-                state.prompts.retain(|p| p.app != app);
             }
+            // A prompt goes once all its destinations are decided.
+            state.settle_prompts(&app);
         }
         self.reapply();
         self.destinations(&app)
@@ -991,8 +1051,8 @@ impl Engine {
                     }
                 }
             }
-            // A decision about one of its destinations answers the app's prompt.
-            state.prompts.retain(|p| p.app != app);
+            // A prompt goes once all its destinations are decided.
+            state.settle_prompts(&app);
         }
         self.save();
         self.reapply();

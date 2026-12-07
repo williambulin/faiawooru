@@ -38,7 +38,7 @@ pub const DEFAULT_PORT: u16 = 47390;
 /// destinations and destination rules, local-only rules, prompt choices. 3: `Choice::Skip`; AllowHost / BlockHost
 /// only set the destination rule. 4: zones: per-zone modes (`PUT /modes`) and per-app, per-zone rules.
 /// 5: `GET /destinations/top`. 6: temporary allows (`Choice::AllowHostFor`, `PUT /destinations/temporary`).
-pub const API_VERSION: u32 = 6;
+pub const API_VERSION: u32 = 7;
 
 /// Seconds of history the backend keeps per app and per interface.
 pub const HISTORY_SECONDS: usize = 600;
@@ -471,22 +471,53 @@ pub struct Request {
     pub zone: Zone,
 }
 
-/// An app without a rule tried to connect while enforcing: the user decides.
+/// An app without a rule tried to connect while enforcing: the user decides. One prompt per app and zone; the
+/// places it tries while the prompt waits join its `destinations`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Prompt {
     pub id: u64,
     pub app: AppId,
     pub name: String,
     pub time_ms: u64,
+    /// The first destination (also the first of `destinations`).
     pub protocol: Protocol,
     pub remote: String,
     pub port: u16,
     pub host: Option<String>,
-    /// The zone of the destination: the one being asked about.
+    /// The zone of the destinations: the one being asked about.
     #[serde(default = "internet")]
     pub zone: Zone,
-    /// How many attempts were blocked while the prompt waited.
+    /// How many attempts were blocked while the prompt waited, all destinations together.
     pub attempts: u64,
+    /// Every place the app tried in this zone while the prompt waited, oldest first. The prompt goes away once
+    /// each of them has a destination rule or a temporary allow.
+    #[serde(default)]
+    pub destinations: Vec<PromptDestination>,
+}
+
+/// One place a prompt's app tried to reach.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PromptDestination {
+    /// What a destination rule for it is set on: the host name when known, else the address.
+    pub host: String,
+    pub remote: String,
+    pub port: u16,
+    pub protocol: Protocol,
+    pub attempts: u64,
+    pub last_ms: u64,
+    /// Its destination rule, if any.
+    #[serde(default)]
+    pub rule: Option<Decision>,
+    /// Allowed without a rule until then (unix ms).
+    #[serde(default)]
+    pub allowed_until_ms: Option<u64>,
+}
+
+impl PromptDestination {
+    /// Has a rule or a running temporary allow.
+    pub fn decided(&self, now_ms: u64) -> bool {
+        self.rule.is_some() || self.allowed_until_ms.is_some_and(|until| until > now_ms)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -524,8 +555,8 @@ pub enum Choice {
     AllowHostFor(u32),
     /// Nowhere.
     BlockAll,
-    /// No decision: the app stays blocked (or follows the mode) and isn't asked about again until the backend
-    /// restarts.
+    /// No decision: the app stays blocked (or follows the mode) and isn't asked about again in the prompt's zone
+    /// until the backend restarts.
     Skip,
 }
 

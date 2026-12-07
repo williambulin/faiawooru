@@ -679,6 +679,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "buhin"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "image",
+ "ksni",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "raw-window-handle",
+ "smallvec",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1616,17 +1632,12 @@ dependencies = [
 name = "faiawooru"
 version = "0.1.4"
 dependencies = [
+ "buhin",
  "embed-resource",
  "faiawooru-api",
  "futures",
  "getrandom 0.3.4",
  "gpui",
- "ksni",
- "libc",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "raw-window-handle",
  "windows 0.61.3",
 ]
 

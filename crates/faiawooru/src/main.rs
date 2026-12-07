@@ -7,31 +7,48 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
-mod graph;
-mod icons;
 mod panel;
 mod platform;
 mod prompt;
-mod scrollbar;
-mod search;
 mod theme;
-mod titlebar;
 
 use backend::Backend;
+use buhin::prelude::*;
+use buhin::window;
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::*;
 
-/// What the tray icon sends to the GPUI thread.
-pub enum Event {
-    /// Left click: show or hide the popup, near this point when known.
-    Toggle(Option<panel::Anchor>),
-    /// Open the main window (or bring it forward).
-    OpenWindow,
-    /// Quit the UI and stop the backend (removing every firewall rule).
-    Quit,
-    /// Quit the UI only; the backend keeps enforcing.
-    QuitUi,
+/// The tray menu's items.
+const OPEN: u32 = 1;
+const OPEN_WINDOW: u32 = 2;
+/// Quit the UI only; the backend keeps enforcing.
+const QUIT_UI: u32 = 3;
+/// Quit the UI and stop the backend (removing every firewall rule).
+const QUIT: u32 = 4;
+
+/// Drawn here: a brick wall (the logo).
+const WALL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.3h18M3 14.6h18M9 4v5.3M15 4v5.3M6 9.3v5.3M12 9.3v5.3M18 9.3v5.3M9 14.6V20M15 14.6V20"/></svg>"#;
+
+fn tray() -> Tray {
+    // macOS menus are in title case.
+    let mac = cfg!(target_os = "macos");
+    Tray::new("faiawooru", |size| platform::draw_icon(size, false))
+        .mac_symbol("shield.lefthalf.filled")
+        .item(TrayItem::action(OPEN, "Open faiawooru").default())
+        .item(TrayItem::action(OPEN_WINDOW, if mac { "Open in a Window" } else { "Open in a window" }))
+        .item(TrayItem::separator())
+        .item(
+            TrayItem::action(
+                QUIT_UI,
+                if mac { "Close the Window Only (Keep the Firewall)" } else { "Close the window only (keep the firewall)" },
+            )
+            .removes_icon(),
+        )
+        .item(
+            TrayItem::action(QUIT, if mac { "Quit and Remove All Firewall Rules" } else { "Quit and remove all firewall rules" })
+                .removes_icon(),
+        )
 }
 
 fn main() {
@@ -44,19 +61,13 @@ fn main() {
     };
     let (sender, mut events) = unbounded();
 
-    Application::new().with_assets(icons::Icons).run(move |cx| {
-        // GPUI quits when its last window closes, so keep one hidden window alive.
-        let hidden = WindowOptions { show: false, focus: false, kind: WindowKind::PopUp, ..Default::default() };
-        match cx.open_window(hidden, |_, cx| cx.new(|_| Empty)) {
-            Ok(hidden) => {
-                let _ = hidden.update(cx, |_, window, _| platform::keep_hidden(window));
-            }
-            Err(e) => eprintln!("faiawooru: could not open the hidden window: {e}"),
-        }
+    Application::new().with_assets(Icons::new().with("wall", WALL)).run(move |cx| {
+        // GPUI quits when its last window closes.
+        window::keep_alive(cx);
 
         let backend = cx.new(|cx| Backend::new(token.clone(), cx));
 
-        let tray = platform::start_tray(move |event| {
+        let tray = start_tray(tray(), move |event| {
             let _ = sender.unbounded_send(event);
         });
         if let Err(e) = &tray {
@@ -75,21 +86,15 @@ fn main() {
             while let Some(event) = events.next().await {
                 let backend = backend.clone();
                 let _ = cx.update(|cx| match event {
-                    Event::Toggle(anchor) => panel::toggle_popup(backend, anchor, cx),
-                    Event::OpenWindow => panel::open_window(backend, cx),
-                    Event::Quit => backend.update(cx, |b, cx| b.shutdown_and_quit(cx)),
-                    Event::QuitUi => cx.quit(),
+                    TrayEvent::Click(anchor) => panel::toggle_popup(backend, anchor, cx),
+                    TrayEvent::Menu(OPEN) => panel::toggle_popup(backend, None, cx),
+                    TrayEvent::Menu(OPEN_WINDOW) => panel::open_window(backend, cx),
+                    TrayEvent::Menu(QUIT) => backend.update(cx, |b, cx| b.shutdown_and_quit(cx)),
+                    TrayEvent::Menu(QUIT_UI) => cx.quit(),
+                    TrayEvent::Menu(_) => {}
                 });
             }
         })
         .detach();
     });
-}
-
-struct Empty;
-
-impl Render for Empty {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
 }

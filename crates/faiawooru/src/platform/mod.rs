@@ -1,12 +1,9 @@
-//! Everything the frontend needs from the OS. Each backend provides:
+//! What the frontend needs from the OS beyond buhin (which has the tray, the window helpers and local time):
 //!
-//! - `start_tray(on_event)`: adds the tray / menu bar / StatusNotifierItem icon; left click sends
-//!   `Event::Toggle` (with the click position when the platform gives one), its menu `Quit` / `QuitUi`.
 //! - `launch_daemon()`: starts `faiawooru-daemon` (next to this executable) with the rights it needs
 //!   (Windows: UAC, Linux: pkexec, macOS: the administrator password dialog).
-//! - `keep_hidden(window)`: the invisible window that keeps GPUI running stays invisible.
-//! - `bring_to_front(window)`, `keep_on_top(window)`.
-//! - `utc_offset_seconds()`: for showing local times.
+//! - `login`: "start at login" for this frontend.
+//! - `draw_icon`: the app icon (the tray's, and the .ico that build.rs embeds).
 
 #[cfg(target_os = "windows")]
 mod windows;

@@ -50,6 +50,8 @@ pub struct Backend {
     pub host_decisions: HashMap<(AppId, String), Decision>,
     /// Apps put out of the way with the eye button: dimmed and listed last. Kept in `hidden-apps.txt`.
     pub hidden: std::collections::HashSet<AppId>,
+    /// This app's own settings (the backend's are in `status`). Kept in `ui-settings.txt`.
+    pub ui: UiSettings,
     /// Every destination by host, polled while a panel shows them (`watch_top`).
     pub top: Option<Vec<TopDestination>>,
     pub watch_top: bool,
@@ -140,6 +142,7 @@ impl Backend {
             destination_errors: HashMap::new(),
             host_decisions: HashMap::new(),
             hidden: load_hidden(),
+            ui: UiSettings::load(),
             top: None,
             watch_top: false,
             started_daemon: port.is_some(),
@@ -427,6 +430,7 @@ impl Backend {
         for destination in self.top.iter_mut().flatten().filter(|d| d.app == app && d.host == host) {
             destination.rule = decision;
         }
+        self.settle_prompts(&app, &host, |d| d.rule = decision, cx);
         let key = app.clone();
         self.act(cx, move |c| c.set_host_rule(app, host, decision), move |b, list, _| {
             if b.expanded.contains(&key) {
@@ -446,6 +450,7 @@ impl Backend {
         for destination in self.top.iter_mut().flatten().filter(|d| d.app == app && d.host == host) {
             destination.allowed_until_ms = until;
         }
+        self.settle_prompts(&app, &host, |d| d.allowed_until_ms = until, cx);
         cx.notify();
         let key = app.clone();
         self.act(cx, move |c| c.allow_host_for(app, host, minutes), move |b, list, _| {
@@ -455,12 +460,41 @@ impl Backend {
         });
     }
 
+    /// Applies a change to `app`'s prompt destinations for `host`; prompts with every destination decided go
+    /// (as the backend does).
+    fn settle_prompts(
+        &mut self,
+        app: &AppId,
+        host: &str,
+        change: impl Fn(&mut faiawooru_api::PromptDestination),
+        cx: &mut Context<Self>,
+    ) {
+        let now = faiawooru_api::now_ms();
+        for prompt in self.prompts.iter_mut().filter(|p| p.app == *app) {
+            for destination in prompt.destinations.iter_mut().filter(|d| d.host == host) {
+                change(destination);
+            }
+        }
+        let before = self.prompts.len();
+        self.prompts.retain(|p| p.app != *app || p.destinations.is_empty() || p.destinations.iter().any(|d| !d.decided(now)));
+        if self.prompts.len() != before {
+            let entity = cx.entity();
+            cx.defer(move |cx| crate::prompt::sync(entity, cx));
+        }
+    }
+
     pub fn answer(&mut self, prompt: u64, choice: Choice, cx: &mut Context<Self>) {
         self.prompts.retain(|p| p.id != prompt);
         let entity = cx.entity();
         // After this update: opening the window renders it, and rendering reads this entity.
         cx.defer(move |cx| crate::prompt::sync(entity, cx));
         self.act(cx, move |c| c.answer(prompt, choice), |_, _, _| {});
+    }
+
+    pub fn set_ui(&mut self, ui: UiSettings, cx: &mut Context<Self>) {
+        self.ui = ui;
+        ui.save();
+        cx.notify();
     }
 
     pub fn toggle_hidden(&mut self, app: AppId, cx: &mut Context<Self>) {
@@ -547,4 +581,48 @@ fn save_hidden(hidden: &std::collections::HashSet<AppId>) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(path, lines.join("\n"));
+}
+
+/// The app's own settings, in `ui-settings.txt` next to the token: `key=true|false` lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiSettings {
+    /// The prompt lists each destination with its own switch (else one line sums them up).
+    pub prompt_destinations: bool,
+    /// The prompt shows the app's rule per zone (else only Block / Allow for the asked zone).
+    pub prompt_zones: bool,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self { prompt_destinations: true, prompt_zones: true }
+    }
+}
+
+impl UiSettings {
+    fn path() -> Option<std::path::PathBuf> {
+        faiawooru_api::token_path().and_then(|p| p.parent().map(|d| d.join("ui-settings.txt")))
+    }
+
+    fn load() -> Self {
+        let mut settings = Self::default();
+        let text = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
+            let on = value.trim() == "true";
+            match key.trim() {
+                "prompt_destinations" => settings.prompt_destinations = on,
+                "prompt_zones" => settings.prompt_zones = on,
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    fn save(self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let text = format!("prompt_destinations={}\nprompt_zones={}\n", self.prompt_destinations, self.prompt_zones);
+        let _ = std::fs::write(path, text);
+    }
 }

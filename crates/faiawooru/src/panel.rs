@@ -8,13 +8,13 @@
 //! its icon, graph, totals and an on / off switch), the request log, and settings. The apps and the requests
 //! can be searched, filtered and sorted by clicking their column headers.
 
-use crate::backend::{Backend, Connection};
-use crate::graph::{bars, graph};
-use crate::scrollbar::{Drag, scrollbar};
-use crate::search::SearchBox;
-use crate::theme::*;
+use crate::backend::{Backend, Connection, UiSettings};
+use crate::theme::{LOCAL, RX, TX};
+use buhin::format::{ago_ms, bytes, clock, count, rate};
+use buhin::prelude::*;
+use buhin::{titlebar, window};
 use faiawooru_api::{
-    Action, AppId, AppTraffic, Decision, InterfaceKind, Request, TopDestination, Zone, ZoneMode, ZoneModes, ZoneRules,
+    Action, AppId, AppTraffic, Decision, InterfaceKind, Request, Series, TopDestination, Zone, ZoneMode, ZoneModes, ZoneRules,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -48,13 +48,6 @@ const COL_HITS: f32 = 60.;
 const COL_BLOCKED: f32 = 52.;
 const COL_LAST: f32 = 58.;
 const COL_RULE: f32 = 80.;
-
-/// Where the tray icon was clicked, in logical screen pixels.
-#[derive(Clone, Copy, Debug)]
-pub struct Anchor {
-    pub x: f32,
-    pub y: f32,
-}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -133,9 +126,9 @@ pub struct Panel {
     backend: Entity<Backend>,
     kind: Kind,
     view: View,
-    search: Entity<SearchBox>,
+    search: Entity<TextInput>,
     /// The Apps menu's own search, pinned at its top.
-    app_search: Entity<SearchBox>,
+    app_search: Entity<TextInput>,
     app_sort: (AppSort, bool),
     app_filter: AppFilter,
     request_sort: (RequestSort, bool),
@@ -143,11 +136,11 @@ pub struct Panel {
     /// Only this app's requests.
     request_app: Option<(AppId, String)>,
     apps_scroll: ScrollHandle,
-    apps_drag: Drag,
+    apps_bar: Scrollbar,
     app_menu_scroll: ScrollHandle,
-    app_menu_drag: Drag,
+    app_menu_bar: Scrollbar,
     requests_scroll: UniformListScrollHandle,
-    requests_drag: Drag,
+    requests_bar: Scrollbar,
     top_sort: (TopSort, bool),
     top_filter: TopFilter,
     /// Apps whose expanded destination list shows everything, not just the first `DESTINATIONS_SHOWN`.
@@ -166,7 +159,7 @@ pub struct Panel {
     /// The zones switched off in the Destinations list (all on by default).
     top_zones_off: HashSet<Zone>,
     top_scroll: UniformListScrollHandle,
-    top_drag: Drag,
+    top_bar: Scrollbar,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -181,26 +174,11 @@ pub fn toggle_popup(backend: Entity<Backend>, anchor: Option<Anchor>, cx: &mut A
     if state.popup_closed_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400)) {
         return;
     }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(placement(anchor, cx))),
-        titlebar: None,
-        focus: true,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_decorations: crate::titlebar::decorations(),
-        app_id: Some("faiawooru".into()),
-        ..Default::default()
-    };
+    let options = window::popup_options(anchor, size(px(POPUP_WIDTH), px(POPUP_HEIGHT)), "faiawooru", cx);
     let opened = cx.open_window(options, |window, cx| cx.new(|cx| Panel::new(backend, Kind::Popup, window, cx)));
     match opened {
         Ok(handle) => {
-            let _ = handle.update(cx, |_, window, _| {
-                window.activate_window();
-                crate::platform::bring_to_front(window);
-            });
+            let _ = handle.update(cx, |_, window, _| window::bring_to_front(window));
             cx.global_mut::<Windows>().popup = Some(handle);
         }
         Err(e) => eprintln!("faiawooru: could not open the popup: {e}"),
@@ -211,28 +189,17 @@ pub fn toggle_popup(backend: Entity<Backend>, anchor: Option<Anchor>, cx: &mut A
 pub fn open_window(backend: Entity<Backend>, cx: &mut App) {
     let existing = cx.default_global::<Windows>().window;
     if let Some(handle) = existing {
-        let shown = handle.update(cx, |_, window, _| {
-            window.activate_window();
-            crate::platform::bring_to_front(window);
-        });
+        let shown = handle.update(cx, |_, window, _| window::bring_to_front(window));
         if shown.is_ok() {
             return;
         }
     }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx))),
-        titlebar: Some(crate::titlebar::options("faiawooru")),
-        focus: true,
-        show: true,
-        kind: WindowKind::Normal,
-        is_movable: true,
-        is_resizable: true,
-        is_minimizable: true,
-        window_min_size: Some(size(px(440.), px(520.))),
-        window_decorations: crate::titlebar::decorations(),
-        app_id: Some("faiawooru".into()),
-        ..Default::default()
-    };
+    let options = window::options(
+        "faiawooru",
+        size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)),
+        Some(size(px(440.), px(520.))),
+        cx,
+    );
     match cx.open_window(options, |window, cx| cx.new(|cx| Panel::new(backend, Kind::Window, window, cx))) {
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -240,37 +207,6 @@ pub fn open_window(backend: Entity<Backend>, cx: &mut App) {
         }
         Err(e) => eprintln!("faiawooru: could not open the window: {e}"),
     }
-}
-
-/// Next to the tray icon: above it when the icon is in the lower half of its display (a taskbar), below it
-/// otherwise (a menu bar or top panel).
-fn placement(anchor: Option<Anchor>, cx: &App) -> Bounds<Pixels> {
-    let size = size(px(POPUP_WIDTH), px(POPUP_HEIGHT));
-    let displays = cx.displays();
-    let display = anchor
-        .and_then(|a| displays.iter().find(|d| d.bounds().contains(&point(px(a.x), px(a.y)))).cloned())
-        .or_else(|| cx.primary_display());
-    let Some(display) = display else {
-        return Bounds::new(point(px(100.), px(100.)), size);
-    };
-    let area = display.bounds();
-    let margin = px(10.);
-    let (left, top, right, bottom) =
-        (area.origin.x, area.origin.y, area.origin.x + area.size.width, area.origin.y + area.size.height);
-    let (x, y) = match anchor {
-        Some(a) => {
-            let (ax, ay) = (px(a.x), px(a.y));
-            let x = ax - size.width / 2.;
-            let y = if ay > top + area.size.height / 2. { ay - size.height - px(14.) } else { ay + px(14.) };
-            (x, y)
-        }
-        // No position from the tray: the usual corner.
-        None if cfg!(target_os = "macos") => (right - size.width - margin, top + px(30.)),
-        None => (right - size.width - margin, bottom - size.height - px(60.)),
-    };
-    let x = x.max(left + margin).min(right - size.width - margin);
-    let y = y.max(top + margin).min(bottom - size.height - margin);
-    Bounds::new(point(x, y), size)
 }
 
 pub(crate) fn zone_icon(zone: Zone) -> &'static str {
@@ -292,9 +228,9 @@ pub(crate) fn mode_text(mode: ZoneMode) -> &'static str {
 
 pub(crate) fn mode_color(mode: ZoneMode) -> u32 {
     match mode {
-        ZoneMode::Allow => ALLOW,
-        ZoneMode::Block => DENY,
-        ZoneMode::Ask => ACCENT,
+        ZoneMode::Allow => theme().success,
+        ZoneMode::Block => theme().danger,
+        ZoneMode::Ask => theme().accent,
     }
 }
 
@@ -323,12 +259,12 @@ pub(crate) fn app_icon(icon: Option<Arc<Image>>, name: &str, size: f32) -> AnyEl
             .flex_none()
             .size(px(size))
             .rounded(px(size / 4.))
-            .bg(rgb(RAISED))
+            .bg(rgb(theme().raised))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(size * 0.55))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(theme().muted))
             .child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
             .into_any_element(),
     }
@@ -347,82 +283,32 @@ fn zone_chip(id: impl Into<ElementId>, zone: Zone, color: u32, own_rule: bool) -
         .justify_center()
         .cursor_pointer()
         .when(own_rule, |d| d.bg(rgba((color << 8) | 0x2e)))
-        .hover(|s| s.bg(rgb(HOVER)))
+        .hover(|s| s.bg(rgb(theme().hover)))
         .child(icon(zone_icon(zone), 14., color).when(!own_rule, |d| d.opacity(0.55)))
 }
 
-/// A filter chip, with an icon before its label when `icon_name` is given.
-fn chip(id: impl Into<ElementId>, icon_name: Option<(&str, u32)>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_1()
-        .px(px(8.))
-        .py(px(2.))
-        .rounded_full()
-        .text_size(px(11.))
-        .cursor_pointer()
-        .border_1()
-        .when(selected, |d| d.border_color(rgb(ACCENT)).text_color(rgb(TEXT)).bg(rgb(RAISED)))
-        .when(!selected, |d| d.border_color(rgb(BORDER)).text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
-        .when_some(icon_name, |d, (name, color)| d.child(icon(name, 12., if selected { color } else { MUTED })))
-        .child(label.into())
-}
-
-/// A clickable column header; `sorted` is `Some(descending)` when the list is sorted by it.
-fn column(id: &'static str, label: &'static str, sorted: Option<bool>, align_end: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(3.))
-        .when(align_end, |d| d.justify_end())
-        .cursor_pointer()
-        .text_color(rgb(if sorted.is_some() { TEXT } else { FAINT }))
-        .hover(|s| s.text_color(rgb(TEXT)))
-        .child(label)
-        .when_some(sorted, |d, descending| {
-            d.child(
-                svg()
-                    .path(if descending { "icons/chevron-down.svg" } else { "icons/chevron-up.svg" })
-                    .size(px(10.))
-                    .text_color(rgb(ACCENT)),
-            )
-        })
-}
-
-fn header_row() -> Div {
-    div()
-        .flex_none()
-        .h(px(24.))
-        .mx(px(6.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap_3()
-        .text_size(px(10.5))
-        .border_b_1()
-        .border_color(rgb(BORDER))
+/// The download / upload graph of `series`; `peak` sets the scale (0: the series' own peak).
+fn graph(series: &Series, peak: u64, grid: bool) -> impl IntoElement {
+    let values = |v: &[u64]| v.iter().map(|&x| x as f32).collect();
+    mirrored_area(values(&series.rx), values(&series.tx), peak as f32, grid, RX, TX)
 }
 
 impl Panel {
     fn new(backend: Entity<Backend>, kind: Kind, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| SearchBox::new("Search", cx));
-        let app_search = cx.new(|cx| SearchBox::new("Search apps", cx));
+        let search = cx.new(|cx| TextInput::new(cx).placeholder("Search").icon("search").clearable(true));
+        let app_search = cx.new(|cx| TextInput::new(cx).placeholder("Search apps").icon("search").clearable(true));
         let mut subscriptions = vec![
             cx.observe(&backend, |_, _, cx| cx.notify()),
-            cx.observe(&app_search, |this, _, cx| {
+            cx.subscribe(&app_search, |this, _, _: &Changed, cx| {
                 this.app_menu_scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify()
             }),
             // Escape in the empty field closes the menu.
-            cx.subscribe(&app_search, |this, _, _: &crate::search::Dismissed, cx| {
+            cx.subscribe(&app_search, |this, _, _: &Dismissed, cx| {
                 this.app_menu = false;
                 cx.notify();
             }),
-            cx.observe(&search, |this, _, cx| {
+            cx.subscribe(&search, |this, _, _: &Changed, cx| {
                 // A new query starts at the top.
                 this.apps_scroll.set_offset(point(px(0.), px(0.)));
                 this.requests_scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
@@ -441,6 +327,10 @@ impl Panel {
                 }
             }));
         }
+        let (apps_scroll, app_menu_scroll) = (ScrollHandle::new(), ScrollHandle::new());
+        let (requests_scroll, top_scroll) = (UniformListScrollHandle::new(), UniformListScrollHandle::new());
+        let requests_bar = Scrollbar::for_handle(requests_scroll.0.borrow().base_handle.clone());
+        let top_bar = Scrollbar::for_handle(top_scroll.0.borrow().base_handle.clone());
         Self {
             backend,
             kind,
@@ -452,12 +342,12 @@ impl Panel {
             request_sort: (RequestSort::Time, true),
             request_filter: RequestFilter::All,
             request_app: None,
-            apps_scroll: ScrollHandle::new(),
-            apps_drag: Drag::default(),
-            app_menu_scroll: ScrollHandle::new(),
-            app_menu_drag: Drag::default(),
-            requests_scroll: UniformListScrollHandle::new(),
-            requests_drag: Drag::default(),
+            apps_bar: Scrollbar::for_handle(apps_scroll.clone()),
+            apps_scroll,
+            app_menu_bar: Scrollbar::for_handle(app_menu_scroll.clone()),
+            app_menu_scroll,
+            requests_scroll,
+            requests_bar,
             top_sort: (TopSort::Hits, true),
             top_filter: TopFilter::All,
             dest_all: HashSet::new(),
@@ -468,14 +358,14 @@ impl Panel {
             app_menu_closed: None,
             request_zones_off: HashSet::new(),
             top_zones_off: HashSet::new(),
-            top_scroll: UniformListScrollHandle::new(),
-            top_drag: Drag::default(),
+            top_scroll,
+            top_bar,
             _subscriptions: subscriptions,
         }
     }
 
     fn query(&self, cx: &App) -> String {
-        lower(self.search.read(cx).query().trim())
+        lower(self.search.read(cx).value().trim())
     }
 
     /// Per zone: block / ask / allow for apps without a rule there.
@@ -488,9 +378,9 @@ impl Panel {
         let mut row = div().flex().items_center().gap(px(6.)).when(!connected, |d| d.opacity(0.5));
         for (z, zone) in zones.into_iter().enumerate() {
             let current = modes.get(zone);
-            let mut toggles = icon_toggles()
+            let mut toggles = segmented()
                 .items_center()
-                .child(div().flex_none().px(px(3.)).child(icon(zone_icon(zone), 14., MUTED)));
+                .child(div().flex_none().px(px(3.)).child(icon(zone_icon(zone), 14., theme().muted)));
             for (k, (icon_name, value, tip)) in [
                 ("block", ZoneMode::Block, "block apps without a rule there"),
                 ("ask", ZoneMode::Ask, "block apps without a rule there, and ask about them"),
@@ -502,7 +392,7 @@ impl Panel {
                 let usable = connected && (value == ZoneMode::Allow || can_block);
                 let tip = format!("{}: {tip}", zone.label());
                 toggles = toggles.child(
-                    icon_toggle(("zone-mode", z * 3 + k), icon_name, mode_color(value), current == value, tip)
+                    segment(("zone-mode", z * 3 + k), icon_name, mode_color(value), current == value, tip)
                         .when(!usable, |d| d.opacity(0.4).cursor_default())
                         .when(usable, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| {
@@ -521,11 +411,11 @@ impl Panel {
             .flex()
             .items_center()
             .gap_2()
-            .child(svg().path("icons/wall.svg").size(px(18.)).text_color(rgb(ACCENT)))
+            .child(svg().path("icons/wall.svg").size(px(18.)).text_color(rgb(theme().accent)))
             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("faiawooru"));
         match self.kind {
             Kind::Window => {
-                crate::titlebar::window_bar(title, self.mode_switch(cx), window.is_maximized()).into_any_element()
+                titlebar::window_bar(window, title, self.mode_switch(cx)).into_any_element()
             }
             Kind::Popup => div()
                 .flex_none()
@@ -535,7 +425,7 @@ impl Panel {
                 .items_center()
                 .gap_2()
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme().border))
                 .child(title)
                 .child(div().flex_1())
                 .child(self.mode_switch(cx))
@@ -546,9 +436,9 @@ impl Panel {
                         .p(px(6.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER)))
+                        .hover(|s| s.bg(rgb(theme().hover)))
                         .tooltip(tooltip("Open in a window"))
-                        .child(icon("expand", 15., MUTED))
+                        .child(icon("expand", 15., theme().muted))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let backend = this.backend.clone();
                             cx.defer(move |cx| open_window(backend, cx));
@@ -563,6 +453,7 @@ impl Panel {
     }
 
     fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = theme();
         let backend = self.backend.read(cx);
         // The button: None, Some(false) "Retry", Some(true) "Restart backend".
         let mut filter_settings = false;
@@ -577,11 +468,11 @@ impl Panel {
                             status.api,
                             faiawooru_api::API_VERSION
                         ),
-                        ACCENT,
+                        theme().accent,
                         Some(true),
                     )
                 } else if let Some(error) = &status.error {
-                    (format!("Firewall error: {error}"), DENY, None)
+                    (format!("Firewall error: {error}"), theme().danger, None)
                 } else if let Some(note) = status.capabilities.note.clone().filter(|_| !status.capabilities.can_block) {
                     // On macOS blocking waits for the user to turn the filter on in System Settings.
                     filter_settings = cfg!(target_os = "macos") && status.capabilities.platform == "macos";
@@ -590,13 +481,13 @@ impl Panel {
                     return None;
                 }
             }
-            Connection::Connecting => ("Connecting to the backend…".into(), MUTED, None),
+            Connection::Connecting => ("Connecting to the backend…".into(), theme().muted, None),
             Connection::Starting(_) => (
                 "Starting the backend; approve the administrator prompt to let it manage the firewall.".into(),
                 TX,
                 None,
             ),
-            Connection::Failed(e) => (e.clone(), DENY, Some(false)),
+            Connection::Failed(e) => (e.clone(), theme().danger, Some(false)),
         };
         Some(
             div()
@@ -606,7 +497,7 @@ impl Panel {
                 .px(px(10.))
                 .py(px(8.))
                 .rounded(px(7.))
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 .border_1()
                 .border_color(rgb(color))
                 .text_size(px(12.))
@@ -616,9 +507,9 @@ impl Panel {
                 .gap_2()
                 .child(icon(
                     match color {
-                        DENY => "error",
-                        ACCENT => "warning",
-                        MUTED => "schedule",
+                        c if c == t.danger => "error",
+                        c if c == t.accent => "warning",
+                        c if c == t.muted => "schedule",
                         _ => "info",
                     },
                     16.,
@@ -627,13 +518,13 @@ impl Panel {
                 .child(div().flex_1().min_w_0().child(text))
                 .when(action == Some(false), |d| {
                     d.child(
-                        icon_button("retry", "refresh", "Retry", color, false)
+                        icon_button("retry", "refresh", "Retry", Variant::Outline(color))
                             .on_click(cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.retry(cx)))),
                     )
                 })
                 .when(filter_settings, |d| {
                     d.child(
-                        icon_button("filter-settings", "settings", "Open System Settings", color, false)
+                        icon_button("filter-settings", "settings", "Open System Settings", Variant::Outline(color))
                             .tooltip(tooltip("Login Items & Extensions → Network Extensions: turn on faiawooru filter"))
                             .on_click(|_, _, _| {
                                 #[cfg(target_os = "macos")]
@@ -643,7 +534,7 @@ impl Panel {
                 })
                 .when(action == Some(true), |d| {
                     d.child(
-                        icon_button("restart", "restart", "Restart backend", color, false)
+                        icon_button("restart", "restart", "Restart backend", Variant::Outline(color))
                             .tooltip(tooltip("Stops the backend (its firewall rules go with it) and starts it again"))
                             .on_click(cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.restart_backend(cx)))),
                     )
@@ -664,7 +555,7 @@ impl Panel {
             .px(px(12.))
             .pt(px(10.))
             .overflow_x_scroll()
-            .child(icon_tab("iface-all", "globe", "All", selected.is_none()).on_click(
+            .child(tab("iface-all", Some("globe"), "All", selected.is_none()).on_click(
                 cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.select_interface(None, cx))),
             ));
         for interface in interfaces {
@@ -683,7 +574,7 @@ impl Panel {
                 _ => "network",
             };
             row = row.child(
-                icon_tab(SharedString::from(format!("iface-{id}")), kind_icon, interface.name.clone(), is_selected)
+                tab(SharedString::from(format!("iface-{id}")), Some(kind_icon), interface.name.clone(), is_selected)
                     .tooltip(tooltip(interface.addresses.join("\n")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = id.clone();
@@ -707,7 +598,7 @@ impl Panel {
                 .gap_1()
                 .child(svg().path(icon).size(px(12.)).text_color(rgb(color)))
                 .child(div().text_size(px(13.)).text_color(rgb(color)).child(rate_text))
-                .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(total_text))
+                .child(div().text_size(px(11.)).text_color(rgb(theme().faint)).child(total_text))
         };
         let graph_height = if self.kind == Kind::Window { 110. } else { 80. };
         div()
@@ -716,9 +607,9 @@ impl Panel {
             .mt(px(10.))
             .p(px(10.))
             .rounded(px(8.))
-            .bg(rgb(PANEL))
+            .bg(rgb(theme().panel))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme().border))
             .flex()
             .flex_col()
             .gap_2()
@@ -736,8 +627,8 @@ impl Panel {
                             .items_center()
                             .gap_1()
                             .text_size(px(11.))
-                            .text_color(rgb(FAINT))
-                            .child(icon("history", 13., FAINT))
+                            .text_color(rgb(theme().faint))
+                            .child(icon("history", 13., theme().faint))
                             .child("last 10 min"),
                     ),
             )
@@ -754,12 +645,12 @@ impl Panel {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(svg().path("icons/block.svg").size(px(11.)).text_color(rgb(DENY)))
-                            .child(div().text_size(px(11.)).text_color(rgb(if blocked_total > 0 { DENY } else { FAINT })).child(
+                            .child(svg().path("icons/block.svg").size(px(11.)).text_color(rgb(theme().danger)))
+                            .child(div().text_size(px(11.)).text_color(rgb(if blocked_total > 0 { theme().danger } else { theme().faint })).child(
                                 format!("{blocked_total} blocked"),
                             )),
                     )
-                    .child(div().flex_1().h(px(22.)).child(bars(blocked, DENY))),
+                    .child(div().flex_1().h(px(22.)).child(bars(blocked.iter().map(|&v| v as f32).collect(), theme().danger))),
             )
     }
 
@@ -789,17 +680,17 @@ impl Panel {
             .px(px(12.))
             .pt(px(10.))
             .pb(px(6.))
-            .child(icon_tab("view-apps", "apps", format!("Apps  {apps}"), self.view == View::Apps).on_click(select(View::Apps)))
+            .child(tab("view-apps", Some("apps"), format!("Apps  {apps}"), self.view == View::Apps).on_click(select(View::Apps)))
             .child(
-                icon_tab("view-requests", "requests", format!("Requests  {requests}"), self.view == View::Requests)
+                tab("view-requests", Some("requests"), format!("Requests  {requests}"), self.view == View::Requests)
                     .on_click(select(View::Requests)),
             )
             .child(
-                icon_tab("view-destinations", "dns", destinations, self.view == View::Destinations)
+                tab("view-destinations", Some("dns"), destinations, self.view == View::Destinations)
                     .on_click(select(View::Destinations)),
             )
             .child(
-                icon_tab("view-settings", "settings", "Settings", self.view == View::Settings).on_click(select(View::Settings)),
+                tab("view-settings", Some("settings"), "Settings", self.view == View::Settings).on_click(select(View::Settings)),
             )
             .child(div().flex_1())
             .when(self.view != View::Settings, |d| d.child(div().w(px(190.)).min_w(px(96.)).text_size(px(12.)).child(self.search.clone())))
@@ -878,15 +769,15 @@ impl Panel {
             .pb(px(6.))
             .child(filter("apps-all", None, "All", AppFilter::All))
             .child(filter("apps-active", Some(("active", TX)), "Active", AppFilter::Active))
-            .child(filter("apps-allowed", Some(("allowed", ALLOW)), "Allowed", AppFilter::Allowed))
-            .child(filter("apps-blocked", Some(("block", DENY)), "Blocked", AppFilter::Blocked))
+            .child(filter("apps-allowed", Some(("allowed", theme().success)), "Allowed", AppFilter::Allowed))
+            .child(filter("apps-blocked", Some(("block", theme().danger)), "Blocked", AppFilter::Blocked))
     }
 
     fn apps_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (key, descending) = self.app_sort;
         let sorted = |k: AppSort| (key == k).then_some(descending);
         let sort = |k: AppSort| cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.sort_apps(k, cx));
-        header_row()
+        header_row().mx(px(6.))
             .child(column("sort-name", "Name", sorted(AppSort::Name), false).flex_1().pl(px(30.)).on_click(sort(AppSort::Name)))
             .child(
                 column("sort-recent", "Last 10 min", sorted(AppSort::Recent), true)
@@ -926,7 +817,7 @@ impl Panel {
         // Rows share the busiest app's scale, so their graphs compare.
         let peak = apps.iter().map(|a| a.history.peak()).max().unwrap_or(0);
         let body = if apps.is_empty() {
-            empty(if empty_list { "No network activity yet." } else { "Nothing matches." })
+            empty_state(if empty_list { "No network activity yet." } else { "Nothing matches." }).into_any_element()
         } else {
             let mut list = div()
                 .id("apps")
@@ -949,7 +840,7 @@ impl Panel {
                 .flex_1()
                 .min_h_0()
                 .child(list)
-                .child(scrollbar(self.apps_scroll.clone(), self.apps_drag.clone()))
+                .child(scrollbar(&self.apps_bar))
                 .into_any_element()
         };
         div()
@@ -993,13 +884,13 @@ impl Panel {
         // One chip per zone: what happens there, filled when it's the app's own rule. A click cycles
         // follow the mode → allow → block.
         let access = {
-            let mut chips = icon_toggles();
+            let mut chips = segmented();
             for (z, &zone) in zones.iter().enumerate() {
                 let rule = app.rules.get(zone);
                 let mode = modes.get(zone);
                 let (color, state) = match rule {
-                    Some(Decision::Allow) => (ALLOW, "allowed (its rule)".to_string()),
-                    Some(Decision::Deny) => (DENY, "blocked (its rule)".to_string()),
+                    Some(Decision::Allow) => (theme().success, "allowed (its rule)".to_string()),
+                    Some(Decision::Deny) => (theme().danger, "blocked (its rule)".to_string()),
                     None => (mode_color(mode), format!("follows the zone: {}", mode_text(mode))),
                 };
                 let next = match rule {
@@ -1036,7 +927,7 @@ impl Panel {
                 .rounded(px(5.))
                 .cursor_pointer()
                 .when(!hidden, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
-                .hover(|s| s.bg(rgb(RAISED)))
+                .hover(|s| s.bg(rgb(theme().raised)))
                 .tooltip(tooltip(if hidden {
                     "Hidden: dimmed and listed last. Click to show it normally."
                 } else {
@@ -1047,11 +938,11 @@ impl Panel {
                     let app = app_id.clone();
                     this.backend.update(cx, |b, cx| b.toggle_hidden(app, cx));
                 }))
-                .child(crate::theme::icon(if hidden { "visibility-off" } else { "visibility" }, 14., if hidden { MUTED } else { FAINT }))
+                .child(buhin::widgets::icon(if hidden { "visibility-off" } else { "visibility" }, 14., if hidden { theme().muted } else { theme().faint }))
         };
         let effective = match allowed_zones(&app, modes, zones) {
-            0 => DENY,
-            n if n == zones.len() => ALLOW,
+            0 => theme().danger,
+            n if n == zones.len() => theme().success,
             _ => LOCAL,
         };
         div()
@@ -1066,8 +957,8 @@ impl Panel {
             .px(px(6.))
             .rounded(px(7.))
             .cursor_pointer()
-            .when(open, |d| d.bg(rgb(PANEL)))
-            .hover(|s| s.bg(rgb(PANEL)))
+            .when(open, |d| d.bg(rgb(theme().panel)))
+            .hover(|s| s.bg(rgb(theme().panel)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let app = toggle_id.clone();
                 this.backend.update(cx, |b, cx| b.toggle_expanded(app, cx));
@@ -1077,7 +968,7 @@ impl Panel {
                     .flex_none()
                     .path(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" })
                     .size(px(10.))
-                    .text_color(rgb(FAINT)),
+                    .text_color(rgb(theme().faint)),
             )
             .child(
                 div()
@@ -1093,7 +984,7 @@ impl Panel {
                             .size(px(8.))
                             .rounded_full()
                             .border_1()
-                            .border_color(rgb(BG))
+                            .border_color(rgb(theme().bg))
                             .bg(rgb(effective)),
                     ),
             )
@@ -1109,7 +1000,7 @@ impl Panel {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(if app.blocked_attempts > 0 { DENY } else { FAINT }))
+                            .text_color(rgb(if app.blocked_attempts > 0 { theme().danger } else { theme().faint }))
                             .truncate()
                             .child(subtitle),
                     ),
@@ -1135,7 +1026,7 @@ impl Panel {
                     .flex_col()
                     .items_end()
                     .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(theme().muted))
                     .tooltip(tooltip(format!("↓ {}   ↑ {}", bytes(app.lifetime_rx), bytes(app.lifetime_tx))))
                     .child(if lifetime > 0 { bytes(lifetime) } else { "–".into() }),
             )
@@ -1146,7 +1037,7 @@ impl Panel {
                     .flex()
                     .justify_end()
                     .text_size(px(11.))
-                    .text_color(rgb(if app.host_rules > 0 { MUTED } else { FAINT }))
+                    .text_color(rgb(if app.host_rules > 0 { theme().muted } else { theme().faint }))
                     .child(if app.host_rules > 0 { app.host_rules.to_string() } else { "–".into() }),
             )
             .child(eye)
@@ -1171,13 +1062,13 @@ impl Panel {
             .mb(px(6.))
             .pl(px(10.))
             .border_l_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme().border))
             .flex()
             .flex_col();
         let Some(list) = list else {
             let (text, color) = match failed {
-                Some(e) => (format!("Couldn't load the destinations: {e}"), DENY),
-                None => ("Loading…".to_string(), FAINT),
+                Some(e) => (format!("Couldn't load the destinations: {e}"), theme().danger),
+                None => ("Loading…".to_string(), theme().faint),
             };
             return frame.child(div().py(px(6.)).text_size(px(11.)).text_color(rgb(color)).child(text)).into_any_element();
         };
@@ -1197,7 +1088,7 @@ impl Panel {
                 .gap_2()
                 .py(px(4.))
                 .text_size(px(10.5))
-                .text_color(rgb(FAINT))
+                .text_color(rgb(theme().faint))
                 .child(if total == 0 {
                     "No destinations seen yet.".to_string()
                 } else {
@@ -1206,7 +1097,7 @@ impl Panel {
                 .when(total > 0, |row| {
                     let key = app.app.clone();
                     row.child(
-                        chip(("dest-custom", index), Some(("settings", ACCENT)), format!("With rules {custom}"), custom_only)
+                        chip(("dest-custom", index), Some(("settings", theme().accent)), format!("With rules {custom}"), custom_only)
                             .tooltip(tooltip(if custom_only {
                                 "Click to show every destination"
                             } else {
@@ -1228,11 +1119,11 @@ impl Panel {
                         .items_center()
                         .gap(px(3.))
                         .cursor_pointer()
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.text_color(rgb(ACCENT)))
-                        .child(icon("requests", 12., MUTED))
+                        .text_color(rgb(theme().muted))
+                        .hover(|s| s.text_color(rgb(theme().accent)))
+                        .child(icon("requests", 12., theme().muted))
                         .child("Show requests")
-                        .child(icon("forward", 12., MUTED))
+                        .child(icon("forward", 12., theme().muted))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_app = Some((app_id.clone(), app_name.clone()));
                             this.view = View::Requests;
@@ -1274,20 +1165,20 @@ impl Panel {
                 stats.push_str(&format!(" · {} blocked", destination.blocked));
             }
             if destination.last_ms > 0 {
-                stats.push_str(&format!(" · {}", ago(destination.last_ms)));
+                stats.push_str(&format!(" · {}", ago_ms(destination.last_ms)));
             }
-            let mut toggles = icon_toggles();
+            let mut toggles = segmented();
             for (k, (icon, color, value, tip)) in [
-                ("block", DENY, Some(Decision::Deny), SharedString::from("Block this destination (and its subdomains)")),
-                ("inherit", MUTED, None, SharedString::from(inherit_tip)),
-                ("check", ALLOW, Some(Decision::Allow), SharedString::from("Allow this destination (and its subdomains)")),
+                ("block", theme().danger, Some(Decision::Deny), SharedString::from("Block this destination (and its subdomains)")),
+                ("inherit", theme().muted, None, SharedString::from(inherit_tip)),
+                ("check", theme().success, Some(Decision::Allow), SharedString::from("Allow this destination (and its subdomains)")),
             ]
             .into_iter()
             .enumerate()
             {
                 let (app, host) = (app.app.clone(), destination.host.clone());
                 toggles = toggles.child(
-                    icon_toggle(("dest", (index << 16) | (n << 2) | k), icon, color, destination.rule == value, tip)
+                    segment(("dest", (index << 16) | (n << 2) | k), icon, color, destination.rule == value, tip)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let (app, host) = (app.clone(), host.clone());
                             this.backend.update(cx, |b, cx| b.set_host_rule(app, host, value, cx));
@@ -1304,14 +1195,14 @@ impl Panel {
                     .px(px(6.))
                     .rounded(px(6.))
                     .group(COPY_ROW)
-                    .hover(|s| s.bg(rgb(PANEL)))
-                    .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(if through { ALLOW } else { DENY })))
+                    .hover(|s| s.bg(rgb(theme().panel)))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(if through { theme().success } else { theme().danger })))
                     .child(
                         div()
                             .id(("dest-zone", (index << 16) | n))
                             .flex_none()
                             .tooltip(tooltip(destination.zone.label()))
-                            .child(icon(zone_icon(destination.zone), 13., FAINT)),
+                            .child(icon(zone_icon(destination.zone), 13., theme().faint)),
                     )
                     .child(
                         div()
@@ -1338,10 +1229,10 @@ impl Panel {
                                     }),
                             )
                             .when(!addresses.is_empty(), |d| {
-                                d.child(div().text_size(px(10.)).text_color(rgb(FAINT)).truncate().child(addresses))
+                                d.child(div().text_size(px(10.)).text_color(rgb(theme().faint)).truncate().child(addresses))
                             }),
                     )
-                    .child(div().flex_none().text_size(px(10.5)).text_color(rgb(FAINT)).child(stats))
+                    .child(div().flex_none().text_size(px(10.5)).text_color(rgb(theme().faint)).child(stats))
                     .child(toggles),
             );
         }
@@ -1360,9 +1251,9 @@ impl Panel {
                         .rounded(px(5.))
                         .cursor_pointer()
                         .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                        .child(icon(if show_all { "chevron-up" } else { "chevron-down" }, 12., MUTED))
+                        .text_color(rgb(theme().muted))
+                        .hover(|s| s.bg(rgb(theme().raised)).text_color(rgb(theme().text)))
+                        .child(icon(if show_all { "chevron-up" } else { "chevron-down" }, 12., theme().muted))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.dest_all.remove(&key) {
@@ -1378,27 +1269,27 @@ impl Panel {
 
     /// An expanded app's rule per zone: block / follow the zone / allow, with what following means now.
     fn zone_rules(&self, index: usize, app: &AppTraffic, modes: ZoneModes, zones: &[Zone], cx: &mut Context<Self>) -> impl IntoElement {
-        let mut section = div().flex_none().flex().flex_col().pt(px(4.)).pb(px(6.)).border_b_1().border_color(rgb(BORDER));
+        let mut section = div().flex_none().flex().flex_col().pt(px(4.)).pb(px(6.)).border_b_1().border_color(rgb(theme().border));
         for (z, &zone) in zones.iter().enumerate() {
             let rule = app.rules.get(zone);
             let mode = modes.get(zone);
             let (status, color) = match rule {
-                Some(Decision::Allow) => ("allowed".to_string(), ALLOW),
-                Some(Decision::Deny) => ("blocked".to_string(), DENY),
+                Some(Decision::Allow) => ("allowed".to_string(), theme().success),
+                Some(Decision::Deny) => ("blocked".to_string(), theme().danger),
                 None => (format!("follows the zone: {}", mode_text(mode)), mode_color(mode)),
             };
-            let mut toggles = icon_toggles();
+            let mut toggles = segmented();
             for (k, (icon_name, toggle_color, value, tip)) in [
-                ("block", DENY, Some(Decision::Deny), format!("Block {} for this app", zone.label())),
-                ("inherit", MUTED, None, format!("Follow the zone ({})", mode_text(mode))),
-                ("check", ALLOW, Some(Decision::Allow), format!("Allow {} for this app", zone.label())),
+                ("block", theme().danger, Some(Decision::Deny), format!("Block {} for this app", zone.label())),
+                ("inherit", theme().muted, None, format!("Follow the zone ({})", mode_text(mode))),
+                ("check", theme().success, Some(Decision::Allow), format!("Allow {} for this app", zone.label())),
             ]
             .into_iter()
             .enumerate()
             {
                 let app_id = app.app.clone();
                 toggles = toggles.child(
-                    icon_toggle(("zone-rule", (index << 8) | (z << 2) | k), icon_name, toggle_color, rule == value, tip).on_click(
+                    segment(("zone-rule", (index << 8) | (z << 2) | k), icon_name, toggle_color, rule == value, tip).on_click(
                         cx.listener(move |this, _, _, cx| {
                             let app = app_id.clone();
                             this.backend.update(cx, |b, cx| b.set_rule(app, Some(zone), value, cx));
@@ -1416,7 +1307,7 @@ impl Panel {
                     .px(px(6.))
                     .child(icon(zone_icon(zone), 15., color))
                     .child(div().flex_none().w(px(96.)).text_size(px(12.)).child(zone.label()))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(10.5)).text_color(rgb(FAINT)).child(status))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(10.5)).text_color(rgb(theme().faint)).child(status))
                     .child(toggles),
             );
         }
@@ -1489,10 +1380,10 @@ impl Panel {
             .px(px(12.))
             .pb(px(6.))
             .child(filter("requests-all", None, "All", RequestFilter::All))
-            .child(filter("requests-allowed", Some(("allowed", ALLOW)), "Allowed", RequestFilter::Allowed))
-            .child(filter("requests-blocked", Some(("block", DENY)), "Blocked", RequestFilter::Blocked))
+            .child(filter("requests-allowed", Some(("allowed", theme().success)), "Allowed", RequestFilter::Allowed))
+            .child(filter("requests-blocked", Some(("block", theme().danger)), "Blocked", RequestFilter::Blocked))
             .child(self.apps_menu(View::Requests, cx))
-            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(BORDER)))
+            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(theme().border)))
             .children(self.backend.read(cx).zones().into_iter().enumerate().map(|(z, zone)| {
                 let on = !self.request_zones_off.contains(&zone);
                 zone_toggle(("requests-zone", z), zone, on).on_click(cx.listener(move |this, _, _, cx| {
@@ -1504,9 +1395,9 @@ impl Panel {
             }))
             .when_some(self.request_app.clone(), |d, (_, name)| {
                 d.child(
-                    chip("requests-app", Some(("apps", ACCENT)), format!("Process: {name}"), true)
+                    chip("requests-app", Some(("apps", theme().accent)), format!("Process: {name}"), true)
                         .tooltip(tooltip("Click to show every process"))
-                        .child(icon("close", 11., MUTED))
+                        .child(icon("close", 11., theme().muted))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_app = None;
                             cx.notify();
@@ -1514,7 +1405,7 @@ impl Panel {
                 )
             })
             .when(self.request_app.is_none(), |d| {
-                d.child(div().text_size(px(10.5)).text_color(rgb(FAINT)).pl(px(4.)).child("click a process to filter by it"))
+                d.child(div().text_size(px(10.5)).text_color(rgb(theme().faint)).pl(px(4.)).child("click a process to filter by it"))
             })
     }
 
@@ -1537,8 +1428,8 @@ impl Panel {
         let shown = apps.iter().filter(|(a, _)| self.app_shown(a, &hidden)).count();
         let filtered = shown < apps.len();
         let label = if filtered { format!("Apps {shown}/{}", apps.len()) } else { "Apps".to_string() };
-        let button = chip(if view == View::Requests { "apps-menu-requests" } else { "apps-menu-top" }, Some(("apps", ACCENT)), label, filtered || self.app_menu)
-            .child(icon(if self.app_menu { "chevron-up" } else { "chevron-down" }, 11., MUTED))
+        let button = chip(if view == View::Requests { "apps-menu-requests" } else { "apps-menu-top" }, Some(("apps", theme().accent)), label, filtered || self.app_menu)
+            .child(icon(if self.app_menu { "chevron-up" } else { "chevron-down" }, 11., theme().muted))
             .on_click(cx.listener(|this, _, window, cx| {
                 // The mouse down outside the menu just closed it: this click is that same one.
                 if this.app_menu_closed.is_some_and(|at| at.elapsed() < Duration::from_millis(300)) {
@@ -1556,7 +1447,7 @@ impl Panel {
         if !self.app_menu {
             return button.into_any_element();
         }
-        let query = lower(self.app_search.read(cx).query().trim());
+        let query = lower(self.app_search.read(cx).value().trim());
         let apps: Vec<(AppId, String)> = apps
             .into_iter()
             .filter(|(a, name)| {
@@ -1579,8 +1470,8 @@ impl Panel {
             .flex_col()
             .rounded(px(8.))
             .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+            .border_color(rgb(theme().border))
+            .bg(rgb(theme().panel))
             .shadow_lg()
             .text_size(px(12.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1594,7 +1485,7 @@ impl Panel {
                     .flex_none()
                     .p(px(6.))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme().border))
                     .child(self.app_search.clone()),
             );
         let mut menu = div()
@@ -1606,7 +1497,7 @@ impl Panel {
             .flex_col()
             .p(px(4.))
             .pr(px(12.))
-            .child(menu_item("apps-menu-all", all, Some(icon("apps", 14., ACCENT).into_any_element()), all_label, false).on_click(cx.listener(
+            .child(menu_check("apps-menu-all", all, Some(icon("apps", 14., theme().accent).into_any_element()), all_label, false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if all {
                         this.excluded_apps.extend(all_ids.iter().cloned());
@@ -1619,16 +1510,16 @@ impl Panel {
                 },
             )))
             .child(
-                menu_item(
+                menu_check(
                     "apps-menu-hidden",
                     self.show_hidden,
-                    Some(icon(if self.show_hidden { "visibility" } else { "visibility-off" }, 14., MUTED).into_any_element()), format!("Show hidden ({})", hidden.len()), false)
+                    Some(icon(if self.show_hidden { "visibility" } else { "visibility-off" }, 14., theme().muted).into_any_element()), format!("Show hidden ({})", hidden.len()), false)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_hidden = !this.show_hidden;
                         cx.notify();
                     })),
             )
-            .child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgb(BORDER)));
+            .child(div().flex_none().h(px(1.)).my(px(4.)).bg(rgb(theme().border)));
         for (n, (app, name)) in apps.into_iter().enumerate() {
             let is_hidden = hidden.contains(&app);
             let image = icons.get(&app.path).cloned().flatten();
@@ -1638,7 +1529,7 @@ impl Panel {
                 None => name.clone(),
             };
             menu = menu.child(
-                menu_item(("apps-menu-app", n), ticked, Some(app_icon(image, &name, 14.).into_any_element()), label, is_hidden)
+                menu_check(("apps-menu-app", n), ticked, Some(app_icon(image, &name, 14.).into_any_element()), label, is_hidden)
                     .tooltip(tooltip(app.path.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.excluded_apps.remove(&app) {
@@ -1657,7 +1548,7 @@ impl Panel {
                 div()
                     .relative()
                     .child(menu)
-                    .child(scrollbar(self.app_menu_scroll.clone(), self.app_menu_drag.clone())),
+                    .child(scrollbar(&self.app_menu_bar)),
             ))).with_priority(1))
             .into_any_element()
     }
@@ -1668,7 +1559,7 @@ impl Panel {
         let sort = |k: RequestSort| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.sort_requests(k, cx))
         };
-        header_row()
+        header_row().mx(px(6.))
             .child(
                 column("sort-time", "Time", sorted(RequestSort::Time), false)
                     .flex_none()
@@ -1703,7 +1594,7 @@ impl Panel {
         let hidden = Rc::new(self.backend.read(cx).hidden.clone());
         let requests = Rc::new(self.visible_requests(cx));
         let body = if requests.is_empty() {
-            empty(if any { "Nothing matches." } else { "No requests seen yet." })
+            empty_state(if any { "Nothing matches." } else { "No requests seen yet." }).into_any_element()
         } else {
             let this = cx.entity().downgrade();
             let count = requests.len();
@@ -1722,7 +1613,7 @@ impl Panel {
                     .pl(px(6.))
                     .pr(px(12.)),
                 )
-                .child(scrollbar(self.requests_scroll.0.borrow().base_handle.clone(), self.requests_drag.clone()))
+                .child(scrollbar(&self.requests_bar))
                 .into_any_element()
         };
         div()
@@ -1802,11 +1693,11 @@ impl Panel {
             .pb(px(6.))
             .child(filter("top-all", None, "All", TopFilter::All))
             .child(
-                filter("top-passed", Some(("allowed", ALLOW)), "Passed", TopFilter::Passed)
+                filter("top-passed", Some(("allowed", theme().success)), "Passed", TopFilter::Passed)
                     .tooltip(tooltip("Never blocked")),
             )
             .child(
-                filter("top-blocked", Some(("block", DENY)), "Blocked", TopFilter::Blocked)
+                filter("top-blocked", Some(("block", theme().danger)), "Blocked", TopFilter::Blocked)
                     .tooltip(tooltip("Blocked at least once")),
             )
             .child({
@@ -1826,7 +1717,7 @@ impl Panel {
                     }))
             })
             .child(self.apps_menu(View::Destinations, cx))
-            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(BORDER)));
+            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(theme().border)));
         for (z, zone) in self.backend.read(cx).zones().into_iter().enumerate() {
             let on = !self.top_zones_off.contains(&zone);
             row = row.child(zone_toggle(("top-zone", z), zone, on).on_click(cx.listener(move |this, _, _, cx| {
@@ -1845,7 +1736,7 @@ impl Panel {
         let sort = |k: TopSort| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.sort_top(k, cx))
         };
-        header_row()
+        header_row().mx(px(6.))
             .child(column("top-sort-host", "Destination", sorted(TopSort::Host), false).flex_1().on_click(sort(TopSort::Host)))
             .child(
                 column("top-sort-app", "App", sorted(TopSort::App), false)
@@ -1871,7 +1762,7 @@ impl Panel {
                     .w(px(COL_LAST))
                     .on_click(sort(TopSort::Last)),
             )
-            .child(div().flex_none().w(px(COL_RULE)).flex().justify_center().text_color(rgb(FAINT)).child("Rule"))
+            .child(div().flex_none().w(px(COL_RULE)).flex().justify_center().text_color(rgb(theme().faint)).child("Rule"))
     }
 
     fn destinations_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1884,11 +1775,11 @@ impl Panel {
         let list = Rc::new(list);
         let this = cx.entity().downgrade();
         let body = if list.is_empty() {
-            empty(match loaded {
+            empty_state(match loaded {
                 None => "Loading…",
                 Some(false) => "No destinations seen yet.",
                 Some(true) => "Nothing matches.",
-            })
+            }).into_any_element()
         } else {
             let count = list.len();
             div()
@@ -1904,7 +1795,7 @@ impl Panel {
                     .pl(px(6.))
                     .pr(px(12.)),
                 )
-                .child(scrollbar(self.top_scroll.0.borrow().base_handle.clone(), self.top_drag.clone()))
+                .child(scrollbar(&self.top_bar))
                 .into_any_element()
         };
         div()
@@ -1931,6 +1822,7 @@ impl Panel {
         let connected = backend.connection == Connection::Connected;
         let (modes, zones) = (backend.modes(), backend.zones());
         let can_block = status.as_ref().is_some_and(|s| s.capabilities.can_block);
+        let ui = backend.ui;
 
         let row = |icon_name: &'static str, title: &'static str, description: String, control: AnyElement| {
             div()
@@ -1940,19 +1832,19 @@ impl Panel {
                 .px(px(12.))
                 .py(px(12.))
                 .rounded(px(8.))
-                .bg(rgb(PANEL))
+                .bg(rgb(theme().panel))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme().border))
                 .child(
                     div()
                         .flex_none()
                         .size(px(32.))
                         .rounded(px(8.))
-                        .bg(rgb(RAISED))
+                        .bg(rgb(theme().raised))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(icon_name, 18., MUTED)),
+                        .child(icon(icon_name, 18., theme().muted)),
                 )
                 .child(
                     div()
@@ -1962,7 +1854,7 @@ impl Panel {
                         .flex_col()
                         .gap_1()
                         .child(div().text_size(px(13.)).child(title))
-                        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(description)),
+                        .child(div().text_size(px(11.)).text_color(rgb(theme().muted)).child(description)),
                 )
                 .child(control)
         };
@@ -1993,7 +1885,7 @@ impl Panel {
             .gap_2()
             .px(px(12.))
             .pb(px(12.))
-            .child(div().pt(px(2.)).text_size(px(11.)).text_color(rgb(MUTED)).child("Apps without a rule for a zone"));
+            .child(div().pt(px(2.)).text_size(px(11.)).text_color(rgb(theme().muted)).child("Apps without a rule for a zone"));
         for (z, zone) in zones.into_iter().enumerate() {
             let description = match zone {
                 Zone::Lan => "Your local network: private and link-local addresses, multicast and broadcast.",
@@ -2009,7 +1901,10 @@ impl Panel {
             {
                 let usable = connected && (value == ZoneMode::Allow || can_block);
                 segments = segments.child(
-                    icon_button(("zone-setting", z * 3 + k), icon_name, label, mode_color(value), current == value)
+                    icon_button(("zone-setting", z * 3 + k), icon_name, label, {
+                        let color = mode_color(value);
+                        if current == value { Variant::Filled(color) } else { Variant::Outline(color) }
+                    })
                         .when(!usable, |d| d.opacity(0.4).cursor_default())
                         .when(usable, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| {
@@ -2020,12 +1915,12 @@ impl Panel {
             }
             list = list.child(row(zone_icon(zone), zone.label(), description.to_string(), segments.into_any_element()));
         }
-        list.child(div().pt(px(6.)).text_size(px(11.)).text_color(rgb(MUTED)).child("General"))
+        list.child(div().pt(px(6.)).text_size(px(11.)).text_color(rgb(theme().muted)).child("General"))
             .child(row(
                 "login",
                 "Start at login",
                 autostart_text,
-                switch("set-autostart", autostart, !connected && backend_autostart.is_some())
+                switch("set-autostart", autostart).when(!connected && backend_autostart.is_some(), |d| d.opacity(0.45))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.backend.update(cx, |b, cx| b.set_autostart(!autostart, cx))
                     }))
@@ -2035,11 +1930,38 @@ impl Panel {
                 "timer",
                 "Time out blocked connections",
                 stall_text,
-                switch("set-stall", stall, !can_stall)
+                switch("set-stall", stall).when(!can_stall, |d| d.opacity(0.45))
                     .when(can_stall, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| this.backend.update(cx, |b, cx| b.set_stall(!stall, cx))))
                     })
                     .when(!can_stall, |d| d.cursor_default())
+                    .into_any_element(),
+            ))
+            .child(div().pt(px(6.)).text_size(px(11.)).text_color(rgb(theme().muted)).child("New connection popup"))
+            .child(row(
+                "list",
+                "List the destinations",
+                "Every place the app tried, each with its own switch. Off: one line sums them up, and you decide \
+                 for the whole zone."
+                    .to_string(),
+                switch("set-prompt-destinations", ui.prompt_destinations)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let ui = UiSettings { prompt_destinations: !ui.prompt_destinations, ..ui };
+                        this.backend.update(cx, |b, cx| b.set_ui(ui, cx))
+                    }))
+                    .into_any_element(),
+            ))
+            .child(row(
+                "network",
+                "List the zones",
+                "The app's rule in every zone, to set them all at once. Off: only Block and Allow for the zone it \
+                 asked about."
+                    .to_string(),
+                switch("set-prompt-zones", ui.prompt_zones)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let ui = UiSettings { prompt_zones: !ui.prompt_zones, ..ui };
+                        this.backend.update(cx, |b, cx| b.set_ui(ui, cx))
+                    }))
                     .into_any_element(),
             ))
             .into_any_element()
@@ -2057,16 +1979,16 @@ impl Panel {
             .items_center()
             .gap_2()
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme().border))
             .text_size(px(11.))
-            .text_color(rgb(FAINT))
+            .text_color(rgb(theme().faint))
             .child(if prompts > 0 {
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_color(rgb(ACCENT))
-                    .child(icon("schedule", 13., ACCENT))
+                    .text_color(rgb(theme().accent))
+                    .child(icon("schedule", 13., theme().accent))
                     .child(if prompts == 1 {
                         "1 app is waiting for a decision".to_string()
                     } else {
@@ -2077,7 +1999,7 @@ impl Panel {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(icon("dns", 13., FAINT))
+                    .child(icon("dns", 13., theme().faint))
                     .child(format!("backend: 127.0.0.1:{} {platform}", self.backend.read(cx).port))
             })
             .child(div().flex_1())
@@ -2091,26 +2013,14 @@ impl Panel {
                     .py(px(4.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(DENY)))
+                    .text_color(rgb(theme().muted))
+                    .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().danger)))
                     .tooltip(tooltip("Stops the backend (every firewall rule is removed) and quits"))
-                    .child(icon("power", 14., MUTED))
+                    .child(icon("power", 14., theme().muted))
                     .child("Quit")
                     .on_click(cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.shutdown_and_quit(cx)))),
             )
     }
-}
-
-fn empty(text: &'static str) -> AnyElement {
-    div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.))
-        .text_color(rgb(FAINT))
-        .child(text)
-        .into_any_element()
 }
 
 fn request_row(
@@ -2124,10 +2034,10 @@ fn request_row(
     let host = request.host.clone().unwrap_or_else(|| request.remote.clone());
     let decided = decisions.get(&(request.app.clone(), host.clone())).copied();
     let group = SharedString::from(format!("request-row-{index}"));
-    let mut toggles = icon_toggles().when(decided.is_none(), |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)));
+    let mut toggles = segmented().when(decided.is_none(), |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)));
     for (k, (icon, color, value, tip)) in [
-        ("block", DENY, Decision::Deny, format!("Block {host} (and its subdomains) for {}", request.name)),
-        ("check", ALLOW, Decision::Allow, format!("Always allow {host} (and its subdomains) for {}", request.name)),
+        ("block", theme().danger, Decision::Deny, format!("Block {host} (and its subdomains) for {}", request.name)),
+        ("check", theme().success, Decision::Allow, format!("Always allow {host} (and its subdomains) for {}", request.name)),
     ]
     .into_iter()
     .enumerate()
@@ -2135,7 +2045,7 @@ fn request_row(
         let (app, host, panel) = (request.app.clone(), host.clone(), panel.clone());
         let selected = decided == Some(value);
         let tip = if selected { format!("{tip}\nSet: click to follow the app again") } else { tip };
-        toggles = toggles.child(icon_toggle(("request-rule", index * 2 + k), icon, color, selected, tip).on_click(
+        toggles = toggles.child(segment(("request-rule", index * 2 + k), icon, color, selected, tip).on_click(
             move |_, _, cx| {
                 cx.stop_propagation();
                 let (app, host) = (app.clone(), host.clone());
@@ -2145,8 +2055,8 @@ fn request_row(
         ));
     }
     let (color, status, status_icon) = match request.action {
-        Action::Allowed => (ALLOW, "allowed", "allowed"),
-        Action::Blocked => (DENY, "blocked", "block"),
+        Action::Allowed => (theme().success, "allowed", "allowed"),
+        Action::Blocked => (theme().danger, "blocked", "block"),
     };
     let target = match &request.host {
         Some(host) => format!("{host}:{}", request.port),
@@ -2173,7 +2083,7 @@ fn request_row(
         .gap_3()
         .px(px(8.))
         .rounded(px(6.))
-        .hover(|s| s.bg(rgb(PANEL)))
+        .hover(|s| s.bg(rgb(theme().panel)))
         .child(
             div()
                 .flex_none()
@@ -2182,7 +2092,7 @@ fn request_row(
                 .items_center()
                 .gap_2()
                 .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(color)))
-                .child(div().text_size(px(11.)).text_color(rgb(FAINT)).child(clock(request.time_ms))),
+                .child(div().text_size(px(11.)).text_color(rgb(theme().faint)).child(clock(request.time_ms))),
         )
         .child(
             div()
@@ -2194,7 +2104,7 @@ fn request_row(
                 .items_center()
                 .gap_2()
                 .cursor_pointer()
-                .hover(|s| s.text_color(rgb(ACCENT)))
+                .hover(|s| s.text_color(rgb(theme().accent)))
                 .tooltip(tooltip(format!("{}\nClick to show only this process", request.app.path)))
                 .on_click(move |_, _, cx| {
                     let _ = panel.update(cx, |this, cx| {
@@ -2218,8 +2128,8 @@ fn request_row(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().text_size(px(12.)).truncate().text_color(rgb(TEXT)).child(target))
-                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
+                .child(div().text_size(px(12.)).truncate().text_color(rgb(theme().text)).child(target))
+                .child(div().text_size(px(10.5)).text_color(rgb(theme().faint)).truncate().child(detail)),
         )
         .child(toggles)
         .child(
@@ -2248,9 +2158,9 @@ fn top_row(
     panel: WeakEntity<Panel>,
 ) -> impl IntoElement + use<> {
     let color = match (d.blocked, d.attempts) {
-        (0, _) => ALLOW,
-        (b, a) if b >= a => DENY,
-        _ => ACCENT,
+        (0, _) => theme().success,
+        (b, a) if b >= a => theme().danger,
+        _ => theme().accent,
     };
     let state = match (d.blocked, d.attempts) {
         (0, _) => "always got through",
@@ -2263,18 +2173,18 @@ fn top_row(
         detail.push_str(" · ");
         detail.push_str(&addresses.join(", "));
     }
-    let mut toggles = icon_toggles();
+    let mut toggles = segmented();
     for (k, (icon_name, toggle_color, value, tip)) in [
-        ("block", DENY, Some(Decision::Deny), format!("Block {} (and its subdomains) for {}", d.host, d.name)),
-        ("inherit", MUTED, None, format!("Follow {}'s rules for {}", d.name, d.zone.label())),
-        ("check", ALLOW, Some(Decision::Allow), format!("Allow {} (and its subdomains) for {}", d.host, d.name)),
+        ("block", theme().danger, Some(Decision::Deny), format!("Block {} (and its subdomains) for {}", d.host, d.name)),
+        ("inherit", theme().muted, None, format!("Follow {}'s rules for {}", d.name, d.zone.label())),
+        ("check", theme().success, Some(Decision::Allow), format!("Allow {} (and its subdomains) for {}", d.host, d.name)),
     ]
     .into_iter()
     .enumerate()
     {
         let (app, host, panel) = (d.app.clone(), d.host.clone(), panel.clone());
         toggles = toggles.child(
-            icon_toggle(("top-rule", index * 3 + k), icon_name, toggle_color, d.rule == value, tip).on_click(
+            segment(("top-rule", index * 3 + k), icon_name, toggle_color, d.rule == value, tip).on_click(
                 move |_, _, cx| {
                     let (app, host) = (app.clone(), host.clone());
                     let _ = panel.update(cx, |this, cx| this.backend.update(cx, |b, cx| b.set_host_rule(app, host, value, cx)));
@@ -2296,7 +2206,7 @@ fn top_row(
         .px(px(8.))
         .rounded(px(6.))
         .group(COPY_ROW)
-        .hover(|s| s.bg(rgb(PANEL)))
+        .hover(|s| s.bg(rgb(theme().panel)))
         .child(
             div()
                 .id(("top-host", index))
@@ -2337,8 +2247,8 @@ fn top_row(
                                 .items_center()
                                 .gap(px(4.))
                                 .min_w_0()
-                                .child(icon(zone_icon(d.zone), 11., FAINT))
-                                .child(div().text_size(px(10.5)).text_color(rgb(FAINT)).truncate().child(detail)),
+                                .child(icon(zone_icon(d.zone), 11., theme().faint))
+                                .child(div().text_size(px(10.5)).text_color(rgb(theme().faint)).truncate().child(detail)),
                         ),
                 ),
         )
@@ -2370,7 +2280,7 @@ fn top_row(
                         .w_full()
                         .h(px(3.))
                         .rounded_full()
-                        .bg(rgb(RAISED))
+                        .bg(rgb(theme().raised))
                         .flex()
                         .justify_end()
                         .child(
@@ -2380,8 +2290,8 @@ fn top_row(
                                 .rounded_full()
                                 .flex()
                                 .overflow_hidden()
-                                .child(div().h_full().w(relative(passed)).bg(rgb(ALLOW)))
-                                .child(div().h_full().flex_1().bg(rgb(DENY))),
+                                .child(div().h_full().w(relative(passed)).bg(rgb(theme().success)))
+                                .child(div().h_full().flex_1().bg(rgb(theme().danger))),
                         ),
                 ),
         )
@@ -2392,7 +2302,7 @@ fn top_row(
                 .flex()
                 .justify_end()
                 .text_size(px(12.))
-                .text_color(rgb(if d.blocked > 0 { DENY } else { FAINT }))
+                .text_color(rgb(if d.blocked > 0 { theme().danger } else { theme().faint }))
                 .child(if d.blocked > 0 { count(d.blocked) } else { "–".to_string() }),
         )
         .child(
@@ -2402,20 +2312,10 @@ fn top_row(
                 .flex()
                 .justify_end()
                 .text_size(px(11.))
-                .text_color(rgb(FAINT))
-                .child(if d.last_ms > 0 { ago(d.last_ms) } else { "–".to_string() }),
+                .text_color(rgb(theme().faint))
+                .child(if d.last_ms > 0 { ago_ms(d.last_ms) } else { "–".to_string() }),
         )
         .child(div().flex_none().w(px(COL_RULE)).flex().justify_center().child(toggles))
-}
-
-/// A count, short: 513, 12.4k, 3.1M.
-fn count(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
-        10_000..1_000_000 => format!("{}k", n / 1_000),
-        _ => format!("{:.1}M", n as f64 / 1e6),
-    }
 }
 
 impl Render for Panel {
@@ -2431,11 +2331,11 @@ impl Render for Panel {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
+            .bg(rgb(theme().bg))
             .border_1()
-            .border_color(rgb(BORDER))
-            .font_family(ui_font())
-            .text_color(rgb(TEXT))
+            .border_color(rgb(theme().border))
+            .font_family(theme().font)
+            .text_color(rgb(theme().text))
             .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
                 // Ctrl+F / Cmd+F: search.
                 if event.keystroke.key == "f" && event.keystroke.modifiers.secondary() {
@@ -2445,7 +2345,7 @@ impl Render for Panel {
             }))
             .when(self.kind == Kind::Window, |d| {
                 d.on_mouse_down(MouseButton::Left, |event, window, cx| {
-                    if crate::titlebar::resize_edges(window, event.position) {
+                    if titlebar::resize_edges(window, event.position) {
                         cx.stop_propagation();
                     }
                 })
@@ -2497,7 +2397,7 @@ fn temporary_pill(id: impl Into<ElementId>, minutes_left: u64, cancel: impl Fn(&
         .text_size(px(10.5))
         .text_color(rgb(LOCAL))
         .bg(rgba((LOCAL << 8) | 0x1c))
-        .hover(|s| s.bg(rgba((DENY << 8) | 0x24)).text_color(rgb(TEXT)))
+        .hover(|s| s.bg(rgba((theme().danger << 8) | 0x24)).text_color(rgb(theme().text)))
         .tooltip(tooltip(format!("Allowed for {minutes_left} more min, without a rule. Click to end it now.")))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
@@ -2505,7 +2405,7 @@ fn temporary_pill(id: impl Into<ElementId>, minutes_left: u64, cancel: impl Fn(&
         })
         .child(icon("timer", 11., LOCAL))
         .child(format!("{minutes_left} min"))
-        .child(icon("close", 10., MUTED))
+        .child(icon("close", 10., theme().muted))
 }
 
 /// A zone pill that switches the zone in or out of a list (on by default).
@@ -2517,43 +2417,3 @@ fn zone_toggle(id: impl Into<ElementId>, zone: Zone, on: bool) -> Stateful<Div> 
     }))
 }
 
-/// A row of the Apps menu: a tick box, an optional icon, the label (dimmed for hidden apps).
-fn menu_item(
-    id: impl Into<ElementId>,
-    ticked: bool,
-    image: Option<AnyElement>,
-    label: String,
-    dimmed: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px(px(6.))
-        .py(px(4.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)))
-        .child(
-            div()
-                .flex_none()
-                .size(px(14.))
-                .rounded(px(3.))
-                .border_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(ticked, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child(icon("check", 11., 0x101010)))
-                .when(!ticked, |d| d.border_color(rgb(MUTED))),
-        )
-        .children(image)
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(rgb(if dimmed { FAINT } else { TEXT }))
-                .child(label),
-        )
-}
