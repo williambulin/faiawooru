@@ -407,20 +407,15 @@ impl Panel {
     }
 
     fn header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let title = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(svg().path("icons/wall.svg").size(px(18.)).text_color(rgb(theme().accent)))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("faiawooru"));
+        let title = titlebar::app_title("wall", "faiawooru", None);
         match self.kind {
             Kind::Window => {
                 titlebar::window_bar(window, title, self.mode_switch(cx)).into_any_element()
             }
             Kind::Popup => div()
                 .flex_none()
-                .h(px(52.))
-                .px(px(14.))
+                .h(px(metrics::TITLEBAR))
+                .px(px(metrics::PAD))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -547,15 +542,7 @@ impl Panel {
         let backend = self.backend.read(cx);
         let selected = backend.interface.clone();
         let interfaces = backend.status.as_ref().map(|s| s.interfaces.clone()).unwrap_or_default();
-        let mut row = div()
-            .id("interfaces")
-            .flex_none()
-            .flex()
-            .gap_1()
-            .px(px(12.))
-            .pt(px(10.))
-            .overflow_x_scroll()
-            .child(tab("iface-all", Some("globe"), "All", selected.is_none()).on_click(
+        let mut group = tab_group().child(tab("iface-all", Some("globe"), "All", selected.is_none()).on_click(
                 cx.listener(|this, _, _, cx| this.backend.update(cx, |b, cx| b.select_interface(None, cx))),
             ));
         for interface in interfaces {
@@ -573,7 +560,7 @@ impl Panel {
                 InterfaceKind::Ethernet => "ethernet",
                 _ => "network",
             };
-            row = row.child(
+            group = group.child(
                 tab(SharedString::from(format!("iface-{id}")), Some(kind_icon), interface.name.clone(), is_selected)
                     .tooltip(tooltip(interface.addresses.join("\n")))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -582,7 +569,14 @@ impl Panel {
                     })),
             );
         }
-        row
+        div()
+            .id("interfaces")
+            .flex_none()
+            .flex()
+            .px(px(metrics::PAD))
+            .pt(px(metrics::GAP_SECTION))
+            .overflow_x_scroll()
+            .child(group)
     }
 
     fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -676,21 +670,25 @@ impl Panel {
             .flex_none()
             .flex()
             .items_center()
-            .gap_1()
-            .px(px(12.))
-            .pt(px(10.))
-            .pb(px(6.))
-            .child(tab("view-apps", Some("apps"), format!("Apps  {apps}"), self.view == View::Apps).on_click(select(View::Apps)))
+            .gap(px(metrics::GAP))
+            .px(px(metrics::PAD))
+            .pt(px(metrics::GAP_SECTION))
+            .pb(px(metrics::GAP))
             .child(
-                tab("view-requests", Some("requests"), format!("Requests  {requests}"), self.view == View::Requests)
-                    .on_click(select(View::Requests)),
-            )
-            .child(
-                tab("view-destinations", Some("dns"), destinations, self.view == View::Destinations)
-                    .on_click(select(View::Destinations)),
-            )
-            .child(
-                tab("view-settings", Some("settings"), "Settings", self.view == View::Settings).on_click(select(View::Settings)),
+                tab_group()
+                    .child(tab("view-apps", Some("apps"), format!("Apps  {apps}"), self.view == View::Apps).on_click(select(View::Apps)))
+                    .child(
+                        tab("view-requests", Some("requests"), format!("Requests  {requests}"), self.view == View::Requests)
+                            .on_click(select(View::Requests)),
+                    )
+                    .child(
+                        tab("view-destinations", Some("dns"), destinations, self.view == View::Destinations)
+                            .on_click(select(View::Destinations)),
+                    )
+                    .child(
+                        tab("view-settings", Some("settings"), "Settings", self.view == View::Settings)
+                            .on_click(select(View::Settings)),
+                    ),
             )
             .child(div().flex_1())
             .when(self.view != View::Settings, |d| d.child(div().w(px(190.)).min_w(px(96.)).text_size(px(12.)).child(self.search.clone())))

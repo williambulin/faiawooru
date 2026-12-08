@@ -110,12 +110,7 @@ impl Render for PromptView {
             .font_family(theme().font)
             .text_color(rgb(theme().text))
             .child(titlebar::dialog_bar(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(svg().path("icons/wall.svg").size(px(14.)).text_color(rgb(theme().accent)))
-                    .child(div().text_size(px(12.)).text_color(rgb(theme().muted)).child("New connection")),
+                titlebar::app_title("wall", "New connection", None),
                 div().when(more > 0, |d| {
                     d.flex()
                         .items_center()
@@ -370,10 +365,10 @@ impl Render for PromptView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(14.))
-                .px(px(16.))
-                .pt(px(16.))
-                .pb(px(12.))
+                .gap(px(metrics::GAP_SECTION + 2.))
+                .px(px(metrics::PAD))
+                .pt(px(metrics::PAD))
+                .pb(px(metrics::PAD))
                 .child(app)
                 .map(|d| match (ui.prompt_destinations, ui.prompt_zones) {
                     (true, _) => d.child(destination_box),
