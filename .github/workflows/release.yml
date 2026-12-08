@@ -85,6 +85,20 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
           git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
           git checkout -q FETCH_HEAD
+      # buhin, the shared UI library, is a path dependency (../buhin): clone it next to this repository. It is private,
+      # so this needs the BUHIN_TOKEN secret, a fine-grained token with read access to williambulin/buhin's contents.
+      - name: Check out buhin
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.BUHIN_TOKEN }}
+        run: |
+          url="$GITHUB_SERVER_URL/williambulin/buhin"
+          if [ -z "$TOKEN" ]; then
+            git clone -q --depth 1 "$url" ../buhin
+          else
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+            git -c http.extraHeader="Authorization: Basic $auth" clone -q --depth 1 "$url" ../buhin
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Linux build dependencies
